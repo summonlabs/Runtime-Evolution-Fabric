@@ -44,8 +44,11 @@ function(ref_apply_strict_flags target)
       target_compile_options(${target} PRIVATE /WX)
     endif()
     if(REF_ENABLE_ASAN)
-      target_compile_options(${target} PRIVATE /fsanitize=address)
-      target_link_options(${target} PRIVATE /fsanitize=address)
+      # /fsanitize=address is a compiler option only (the linker does not know
+      # it: LNK4044). It needs debug information (C5072 without /Zi, LNK4302
+      # without /DEBUG) and a non-incremental link (LNK4300).
+      target_compile_options(${target} PRIVATE /fsanitize=address /Zi)
+      target_link_options(${target} PRIVATE /INCREMENTAL:NO /DEBUG)
     endif()
     target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
   else()

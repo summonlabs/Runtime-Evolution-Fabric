@@ -57,9 +57,9 @@ struct Registrar {
 #define REF_CHECK_EQ(actual, expected)                                                         \
   do {                                                                                         \
     ++::reftest::g_checks;                                                                     \
-    const auto& ref_actual_value = (actual);                                                    \
-    const auto& ref_expected_value = (expected);                                                \
-    if (!(ref_actual_value == ref_expected_value)) {                                            \
+    /* Compared in one full expression: an operand may refer into a temporary that             \
+       would be dead after a declaration of its own. */                                        \
+    if (!((actual) == (expected))) {                                                           \
       ::reftest::report_failure(__FILE__, __LINE__,                                             \
                                 std::string("expected " #actual " == " #expected));            \
     }                                                                                          \

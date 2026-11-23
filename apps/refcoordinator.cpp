@@ -54,7 +54,13 @@ int main(int argc, char** argv) {
     std::string line;
     while (std::getline(std::cin, line)) {
       if (line == "stop" || line == "quit") {
-        stop_requested = true;
+        // Set under stop_mutex: the main thread tests the flag under that mutex
+        // before it waits, and a notification that fell between its test and
+        // its wait was lost, so the coordinator never stopped.
+        {
+          std::lock_guard<std::mutex> lock(stop_mutex);
+          stop_requested = true;
+        }
         stop_ready.notify_all();
         return;
       }
