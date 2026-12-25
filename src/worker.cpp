@@ -60,8 +60,13 @@ ProtocolHandshake RuntimeWorker::make_handshake() const {
   handshake.supported_protocols = config_.supported_protocols;
   handshake.required_minimum = config_.supported_protocols.lowest();
   handshake.supported_schemas = config_.supported_schemas;
-  handshake.committed_schema = config_.committed_schema.is_set() ? config_.committed_schema
-                                                                 : config_.supported_schemas.lowest();
+  // The generation the state is really in, when there is a state to look at: a
+  // runtime that cannot read it must not be admitted on the strength of its
+  // configuration.
+  const SchemaGeneration observed = observed_schema();
+  handshake.committed_schema = observed.is_set()                    ? observed
+                               : config_.committed_schema.is_set() ? config_.committed_schema
+                                                                   : config_.supported_schemas.lowest();
   handshake.capability_generation = config_.capability_generation;
   handshake.features = config_.features;
   handshake.declared_role = config_.role.empty() ? NoteText::from_valid("runtime-worker") : config_.role;
@@ -85,7 +90,7 @@ Status RuntimeWorker::initialize_state(std::string_view owner, std::uint64_t mut
   if (status.is_failure()) return status;
   status = object.set_u64(FieldId::from_valid("mutation_counter"), mutation_counter);
   if (status.is_failure()) return status;
-  status = object.set_text(FieldId::from_valid("legacy_token"), std::string("token-") + owner.data());
+  status = object.set_text(FieldId::from_valid("legacy_token"), "token-" + std::string(owner));
   if (status.is_failure()) return status;
   StateFile file;
   file.header.format = kStateFormatGenerationV1;
@@ -141,6 +146,7 @@ Status RuntimeWorker::connect_and_register(HandshakeOutcome& outcome) {
     return Status::failure(code.has_value() ? *code : ErrorCode::Conflict, message);
   }
   registered_ = true;
+  drained_ = false;
   if (config_.reconcile_on_start) {
     // A real runtime reports what it observes before it is trusted again.
     (void)report_reconciliation();
@@ -224,7 +230,7 @@ std::uint64_t RuntimeWorker::observed_counter() const {
 }
 
 Status RuntimeWorker::apply_mutation(std::uint64_t amount) {
-  if (!permits_mutation(client_.operation_class())) {
+  if (drained_ || !permits_mutation(client_.operation_class())) {
     ++stats_.mutations_rejected;
     return Status::failure(ErrorCode::Unauthorized,
                            "negotiated operation class does not permit mutating this runtime's state");
@@ -235,8 +241,16 @@ Status RuntimeWorker::apply_mutation(std::uint64_t amount) {
   StateObject object;
   const Status decoded = StateObject::decode(file.payload, object);
   if (decoded.is_failure()) return decoded;
+  if (!config_.supported_schemas.contains(file.header.generation)) {
+    ++stats_.mutations_rejected;
+    return Status::failure(ErrorCode::Incompatible,
+                           "state is at a schema generation this runtime does not support");
+  }
   const StateValue* current = object.find(FieldId::from_valid("mutation_counter"));
-  const std::uint64_t next = (current == nullptr ? 0 : current->number) + amount;
+  std::uint64_t next = 0;
+  if (!checked_add(current == nullptr ? 0 : current->number, amount, next)) {
+    return Status::failure(ErrorCode::LimitExceeded, "mutation counter would overflow");
+  }
   const Status set = object.set_u64(FieldId::from_valid("mutation_counter"), next);
   if (set.is_failure()) return set;
   file.payload = object.encode();
@@ -297,7 +311,7 @@ Status RuntimeWorker::handle_migration(const Frame& frame, const WireMessage& me
   // rollout since this session was established, and a worker never grants
   // itself authority it has not been given.
   (void)send_heartbeat();
-  if (!permits_mutation(client_.operation_class())) {
+  if (drained_ || !permits_mutation(client_.operation_class())) {
     // A canary or drained runtime never mutates authoritative state.
     ++stats_.migrations_blocked;
     (void)send_completion(frame, plan, stage_id, stage_generation, MigrationOutcome::Blocked,
@@ -351,12 +365,15 @@ Status RuntimeWorker::handle_rollback(const Frame& frame, const WireMessage& mes
   StateFile file;
   const Status read = read_state(file);
   if (read.is_failure()) return read;
+  if (!target.is_set() || file.header.generation == target) return Status::ok();  // nothing to take back
   MigrationContract contract;
   contract.id = MigrationId::from_valid("rollback");
   contract.generation = MigrationGeneration::first();
   contract.schema = SchemaId::from_valid("component-state");
-  contract.source = file.header.generation;
-  contract.target = target;
+  // The contract of the migration that is reversed: it led from the generation
+  // to restore to the one the state is in.
+  contract.source = target;
+  contract.target = file.header.generation;
   contract.runtime_generation = config_.generation;
   contract.epoch = frame.header.evolution_epoch.is_set() ? frame.header.evolution_epoch
                                                          : EvolutionEpoch::from_raw(1);
@@ -379,7 +396,7 @@ Status RuntimeWorker::handle_state_transform(const Frame& frame, const WireMessa
 
 Status RuntimeWorker::serve_one() {
   Frame frame;
-  const Status received = recv_frame(client_.connection(), frame);
+  const Status received = client_.next_frame(frame);
   if (received.is_failure()) return received;
   ++stats_.frames_received;
   const Status envelope = validate_frame_envelope(frame);
@@ -398,11 +415,24 @@ Status RuntimeWorker::serve_one() {
     return Status::failure(ErrorCode::StaleGeneration,
                            "frame protocol generation exceeds the negotiated generation");
   }
+  if (frame.header.coordinator_epoch != client_.coordinator_epoch()) {
+    ++stats_.frames_rejected;
+    return Status::failure(ErrorCode::StaleEpoch, "frame carries another coordinator epoch than the session");
+  }
   WireMessage message;
   const Status decoded = WireMessage::decode(frame.payload, message);
   if (decoded.is_failure()) {
     ++stats_.frames_rejected;
     return decoded;
+  }
+  if (frame.header.evolution_epoch != client_.evolution_epoch()) {
+    // A plan was started or ended since this session was negotiated. Whatever the
+    // request asks for, the coordinator refuses an answer under the old epoch, so
+    // the session is negotiated again first.
+    HandshakeOutcome renegotiated;
+    const Status status = client_.renegotiate(make_handshake(), renegotiated);
+    if (status.is_failure()) return status;
+    handshake_ = renegotiated;
   }
   switch (frame.header.type) {
     case MessageType::RequestDrain:

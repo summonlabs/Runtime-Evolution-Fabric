@@ -17,6 +17,47 @@ using internal::ok_result;
 
 CommandResult failure_json(const Status& status) { return internal::failure_result(status); }
 
+// Progress order of a candidate generation. States that are not part of forward
+// progress (draining, rolled back, retired) report -1: a candidate is never
+// dragged out of one of them, and a plan does not advance without its candidate.
+int candidate_progress(LifecycleState state) noexcept {
+  switch (state) {
+    case LifecycleState::CanaryActive: return 1;
+    case LifecycleState::MixedVersionActive: return 2;
+    case LifecycleState::RolloutActive: return 3;
+    case LifecycleState::Current: return 4;
+    case LifecycleState::Draining:
+    case LifecycleState::RollbackPending:
+    case LifecycleState::RollingBack:
+    case LifecycleState::RolledBack:
+    case LifecycleState::RetirementPending:
+    case LifecycleState::Retired:
+    case LifecycleState::RevalidationRequired:
+    case LifecycleState::Failed:
+      return -1;
+    default: return 0;
+  }
+}
+
+// Whether the edge the plan was approved against carries the evidence the plan
+// asks for: provenance for every aspect, and an age counted from its publication.
+bool required_evidence_met(const EvolutionPlan& plan, const DurableState& state) {
+  if (plan.required_evidence.empty()) return true;
+  const CompatibilityEdge* edge = state.matrix.find(plan.current_generation, plan.candidate_generation);
+  if (edge == nullptr) return false;
+  const auto strength = [](EvidenceClass provenance) {
+    return provenance == EvidenceClass::Real ? 2 : provenance == EvidenceClass::Synthetic ? 1 : 0;
+  };
+  const std::uint64_t age = state.evidence_generation.raw() - edge->evidence.raw();
+  for (const auto& required : plan.required_evidence) {
+    if (required.max_age_generations != 0 && age > required.max_age_generations) return false;
+    for (const auto& aspect : edge->aspects) {
+      if (strength(aspect.provenance) < strength(required.minimum_provenance)) return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -55,6 +96,11 @@ CommandResult EvolutionCoordinator::command_register_component(const PeerIdentit
     Status published = existing == nullptr ? durable_.components.publish(version) : Status::ok();
     if (published.is_failure()) return failure_json(published);
     if (existing != nullptr) {
+      if (version.capability_generation < existing->capability_generation) {
+        // The same rule as for a capability publication.
+        return failure_json(Status::failure(ErrorCode::StaleGeneration,
+                                            "capability generation is older than the recorded one"));
+      }
       // Refresh capability declaration without touching lifecycle.
       RuntimeComponentVersion updated = *existing;
       updated.capability_generation = version.capability_generation;
@@ -64,6 +110,7 @@ CommandResult EvolutionCoordinator::command_register_component(const PeerIdentit
       const Status stored = durable_.components.publish(updated);
       if (stored.is_failure()) return failure_json(stored);
     }
+    refresh_worker_authority_locked(version.component);
     durable_.evidence_generation = durable_.evidence_generation.next();
     const Status encoded_status = encode_locked(encoded);
     if (encoded_status.is_failure()) return failure_json(encoded_status);
@@ -302,8 +349,12 @@ CommandResult EvolutionCoordinator::command_create_plan(const PeerIdentity& peer
     if (!schema_floor.is_set()) schema_floor = current->schemas.supported.highest();
 
     EvolutionPlan plan;
-    plan.id = spec.id.empty() ? EvolutionPlanId::from_valid("plan-" + std::to_string(durable_.plans.size() + 1))
-                              : spec.id;
+    plan.id = spec.id;
+    for (std::size_t number = durable_.plans.size() + 1; spec.id.empty(); ++number) {
+      // The next number whose identity has not been taken by name.
+      plan.id = EvolutionPlanId::from_valid("plan-" + std::to_string(number));
+      if (durable_.plans.find(plan.id) == durable_.plans.end()) break;
+    }
     if (durable_.plans.find(plan.id) != durable_.plans.end()) {
       // Plans are history and are never replaced. Inserting under an identity
       // that exists would change nothing and still report a new plan.
@@ -425,7 +476,9 @@ StagePreconditions EvolutionCoordinator::stage_preconditions_locked(const Evolut
     (void)id;
     if (worker.component != plan.component) continue;
     if (worker.generation != plan.current_generation) continue;
-    if (worker.active && !worker.draining) any_undrained_old = true;
+    // A worker that was asked to drain is a writer until it reports that it has
+    // finished, and it is not active any more once it has.
+    if (worker.active) any_undrained_old = true;
   }
   preconditions.new_writer_fence_satisfied = !any_undrained_old;
   preconditions.rollback_valid = plan.rollback_barrier_crossed;
@@ -480,6 +533,27 @@ CommandResult EvolutionCoordinator::command_advance_stage(const PeerIdentity& pe
       return failure_json(Status::failure(
           ErrorCode::StaleEvidence, "feature-gate generation changed since the plan was bound; rebind the plan"));
     }
+    if (plan->coordinator_epoch != durable_.coordinator_epoch) {
+      return failure_json(Status::failure(
+          ErrorCode::StaleEpoch, "coordinator restarted since the plan was bound; rebind the plan"));
+    }
+    const auto authoritative = durable_.components.authoritative_generation(plan->component);
+    if (authoritative.has_value() && *authoritative != plan->current_generation &&
+        *authoritative != plan->candidate_generation) {
+      return failure_json(Status::failure(
+          ErrorCode::StalePlan, "another runtime generation is authoritative; the plan evolves away from an old one"));
+    }
+    const RuntimeComponentVersion* rolled_out =
+        durable_.components.find(plan->component, plan->candidate_generation);
+    if (rolled_out == nullptr || candidate_progress(rolled_out->lifecycle) < 0) {
+      // The stage would move on without a candidate to give authority to.
+      return failure_json(Status::failure(
+          ErrorCode::Conflict, "candidate generation has left the rollout; the plan cannot advance"));
+    }
+    if (!required_evidence_met(*plan, durable_)) {
+      return failure_json(Status::failure(ErrorCode::StaleEvidence,
+                                          "compatibility evidence does not meet what the plan requires"));
+    }
     const StagePreconditions preconditions = stage_preconditions_locked(*plan);
     const StageDecision decision = evaluate_stage_advance(*plan, target, preconditions);
     if (!decision.is_allowed()) {
@@ -515,27 +589,6 @@ CommandResult EvolutionCoordinator::command_advance_stage(const PeerIdentity& pe
     // effect may not: the candidate is walked through every state up to the one
     // the target stage implies.
     {
-      // Progress order of a candidate generation. States that are not part of
-      // forward progress (draining, rolled back, retired) report -1 and stop the
-      // walk so a candidate is never dragged out of a terminal-ish state.
-      const auto progress_rank = [](LifecycleState state) -> int {
-        switch (state) {
-          case LifecycleState::CanaryActive: return 1;
-          case LifecycleState::MixedVersionActive: return 2;
-          case LifecycleState::RolloutActive: return 3;
-          case LifecycleState::Current: return 4;
-          case LifecycleState::Draining:
-          case LifecycleState::RollbackPending:
-          case LifecycleState::RollingBack:
-          case LifecycleState::RolledBack:
-          case LifecycleState::RetirementPending:
-          case LifecycleState::Retired:
-          case LifecycleState::RevalidationRequired:
-          case LifecycleState::Failed:
-            return -1;
-          default: return 0;
-        }
-      };
       const std::uint8_t rank = rollout_stage_rank(target);
       const LifecycleState walk[] = {LifecycleState::CanaryActive, LifecycleState::MixedVersionActive,
                                      LifecycleState::RolloutActive, LifecycleState::Current};
@@ -549,45 +602,30 @@ CommandResult EvolutionCoordinator::command_advance_stage(const PeerIdentity& pe
         const RuntimeComponentVersion* version =
             durable_.components.find(plan->component, plan->candidate_generation);
         if (version == nullptr) break;
-        const int current_progress = progress_rank(version->lifecycle);
-        if (current_progress < 0) break;
-        if (current_progress >= progress_rank(walk[i])) continue;
+        if (candidate_progress(version->lifecycle) >= candidate_progress(walk[i])) continue;
         transition = advance_lifecycle_locked(plan->component, plan->candidate_generation, walk[i]);
       }
     }
-    switch (target) {
-      case RolloutStage::CanaryCohort:
-      case RolloutStage::MixedVersionCohort:
-      case RolloutStage::ExpandedCohort:
-        break;
-      case RolloutStage::MigrationBarrier:
-        if (plan->migration_target.is_set()) plan->schema_generation = plan->migration_target;
-        break;
-      case RolloutStage::NewWriterEnabled: {
-        plan->new_writer_enabled = true;
-        if (candidate != nullptr) {
-          plan->protocol_generation = candidate->protocols.supported.highest();
-          const SchemaGeneration native = candidate->schemas.writable.highest();
-          if (native.is_set()) plan->schema_generation = native;
-        }
-        break;
+    // The same holds for what the later stages do to the plan and to the old
+    // generation.
+    const auto reached = [target](RolloutStage stage) {
+      return rollout_stage_rank(target) >= rollout_stage_rank(stage);
+    };
+    if (reached(RolloutStage::MigrationBarrier) && !plan->new_writer_enabled && plan->migration_target.is_set()) {
+      plan->schema_generation = plan->migration_target;
+    }
+    if (reached(RolloutStage::NewWriterEnabled) && !plan->new_writer_enabled) {
+      plan->new_writer_enabled = true;
+      if (candidate != nullptr) {
+        plan->protocol_generation = candidate->protocols.supported.highest();
+        const SchemaGeneration native = candidate->schemas.writable.highest();
+        if (native.is_set()) plan->schema_generation = native;
       }
-      case RolloutStage::OldWriterDrain:
-        if (current != nullptr && current->lifecycle != LifecycleState::Draining) {
-          transition = advance_lifecycle_locked(plan->component, plan->current_generation,
-                                                LifecycleState::Draining);
-        }
-        break;
-      case RolloutStage::FullPromotion:
-        // The candidate was promoted to CURRENT by the walk above; the old
-        // generation is drained here.
-        if (transition.is_ok() && current != nullptr && current->lifecycle != LifecycleState::Draining) {
-          transition = advance_lifecycle_locked(plan->component, plan->current_generation,
-                                                LifecycleState::Draining);
-        }
-        break;
-      default:
-        break;
+    }
+    if (reached(RolloutStage::OldWriterDrain) && transition.is_ok() && current != nullptr &&
+        current->lifecycle != LifecycleState::Draining && current->lifecycle != LifecycleState::RetirementPending &&
+        current->lifecycle != LifecycleState::Retired) {
+      transition = advance_lifecycle_locked(plan->component, plan->current_generation, LifecycleState::Draining);
     }
     if (transition.is_failure()) {
       // Nothing was persisted, and the command scope puts the plan, the stage
@@ -642,6 +680,7 @@ CommandResult EvolutionCoordinator::command_rebind_plan(const PeerIdentity& peer
     plan->generation = plan->generation.next();
     plan->matrix_generation = durable_.matrix.generation();
     plan->gate_generation = durable_.gates.generation();
+    plan->coordinator_epoch = durable_.coordinator_epoch;
     plan->evidence = durable_.evidence_generation;
     result.status = Status::ok();
     JsonWriter writer;
@@ -678,6 +717,9 @@ CommandResult EvolutionCoordinator::command_enable_feature(const PeerIdentity& p
     if (plan == nullptr) return failure_json(Status::failure(ErrorCode::NotFound, "plan is not known"));
     if (plan->superseded) {
       return failure_json(Status::failure(ErrorCode::StalePlan, "superseded plan cannot enable features"));
+    }
+    if (plan->stage == RolloutStage::RolledBack) {
+      return failure_json(Status::failure(ErrorCode::StalePlan, "rolled back plan cannot enable features"));
     }
     const FeatureGate* gate = durable_.gates.find(feature);
     if (gate == nullptr) return failure_json(Status::failure(ErrorCode::NotFound, "feature gate is not defined"));

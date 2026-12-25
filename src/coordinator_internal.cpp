@@ -10,7 +10,7 @@ EvolutionCoordinator::CommandScope::CommandScope(EvolutionCoordinator& coordinat
 
 void EvolutionCoordinator::CommandScope::begin_locked() {
   durable_ = coordinator_->durable_;
-  pending_actions_ = coordinator_->pending_actions_;
+  live_workers_ = coordinator_->live_workers_;
   armed_ = true;
 }
 
@@ -21,7 +21,16 @@ EvolutionCoordinator::CommandScope::~CommandScope() {
   // nothing. Session authority is derived from the durable state and follows it.
   internal::StateLockGuard guard(coordinator_->state_mutex_, coordinator_->state_lock_owner_);
   coordinator_->durable_ = std::move(durable_);
-  coordinator_->pending_actions_ = std::move(pending_actions_);
+  for (const auto& [id, before] : live_workers_) {
+    const auto live = coordinator_->live_workers_.find(id);
+    if (live == coordinator_->live_workers_.end() || live->second.session != before.session ||
+        live->second.boot != before.boot) {
+      continue;
+    }
+    live->second.active = before.active;
+    live->second.draining = before.draining;
+    live->second.fenced = before.fenced;
+  }
   coordinator_->refresh_all_worker_authority_locked();
 }
 

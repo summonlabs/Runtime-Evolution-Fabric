@@ -224,21 +224,22 @@ SchemaCompatResult SchemaRegistry::write_compatibility(const SchemaId& id, Schem
     return result;
   }
   // Find any format the writer may emit that the consumer declares readable.
-  for (SchemaGeneration format = writer_descriptor->writable_formats.min;
-       format.is_set() && format <= writer_descriptor->writable_formats.max; format = format.next()) {
-    if (consumer_descriptor->can_read_format(format)) {
-      if (writer == consumer) {
-        result.outcome = CompatOutcome::FullyCompatible;
-        result.detail = DetailText::from_valid("same schema generation");
-      } else if (format == consumer) {
-        result.outcome = CompatOutcome::WriteCompatible;
-        result.detail = DetailText::from_valid("writer can emit the consumer's own format");
-      } else {
-        result.outcome = CompatOutcome::MixedVersionCompatible;
-        result.detail = DetailText::from_valid("writer and consumer share a common stored format");
-      }
-      return result;
+  // The oldest one is taken from the overlap of the two ranges: a declared range
+  // can be as wide as the counter, so it is never walked.
+  const SchemaGeneration format =
+      std::max(writer_descriptor->writable_formats.min, consumer_descriptor->readable_formats.min);
+  if (writer_descriptor->can_write_format(format) && consumer_descriptor->can_read_format(format)) {
+    if (writer == consumer) {
+      result.outcome = CompatOutcome::FullyCompatible;
+      result.detail = DetailText::from_valid("same schema generation");
+    } else if (format == consumer) {
+      result.outcome = CompatOutcome::WriteCompatible;
+      result.detail = DetailText::from_valid("writer can emit the consumer's own format");
+    } else {
+      result.outcome = CompatOutcome::MixedVersionCompatible;
+      result.detail = DetailText::from_valid("writer and consumer share a common stored format");
     }
+    return result;
   }
   result.outcome = CompatOutcome::IncompatibleSchema;
   result.detail = DetailText::from_valid("no format exists that the writer may emit and the consumer reads");

@@ -65,26 +65,6 @@ Status read_version(ByteReader& reader, RuntimeVersionId& version, const char* w
   return Status::ok();
 }
 
-void write_evidence_ref(ByteWriter& writer, const EvidenceRef& evidence) {
-  writer.u8(static_cast<std::uint8_t>(evidence.provenance));
-  writer.generation(evidence.generation);
-  writer.ident(evidence.source);
-  writer.text(evidence.detail.view(), DetailText::capacity);
-}
-
-Status read_evidence_ref(ByteReader& reader, EvidenceRef& evidence, const char* what) {
-  const std::uint8_t provenance = reader.u8();
-  if (reader.failed() || provenance > static_cast<std::uint8_t>(EvidenceClass::Unsupported)) {
-    return Status::failure(ErrorCode::Corrupt, what);
-  }
-  evidence.provenance = static_cast<EvidenceClass>(provenance);
-  evidence.generation = reader.generation<EvidenceGenerationTag>();
-  evidence.source = reader.ident<EvidenceSourceIdTag, 63>();
-  evidence.detail = reader.text<DetailText::capacity>();
-  if (reader.failed()) return Status::failure(ErrorCode::Truncated, what);
-  return Status::ok();
-}
-
 void write_required_evidence(ByteWriter& writer, const RequiredEvidence& required) {
   writer.u8(static_cast<std::uint8_t>(required.minimum_provenance));
   writer.u64(required.max_age_generations);
@@ -159,7 +139,7 @@ void write_component_version(ByteWriter& writer, const RuntimeComponentVersion& 
   writer.u8(static_cast<std::uint8_t>(version.provenance));
   writer.generation(version.evidence);
   writer.generation(version.epoch);
-  writer.text(version.notes.view(), NoteText::capacity);
+  writer.text(version.notes.view(), DetailText::capacity);
 }
 
 Status read_component_version(ByteReader& reader, RuntimeComponentVersion& version) {
@@ -233,7 +213,7 @@ Status read_component_version(ByteReader& reader, RuntimeComponentVersion& versi
   const std::uint8_t provenance = reader.u8();
   version.evidence = reader.generation<EvidenceGenerationTag>();
   version.epoch = reader.generation<EvolutionEpochTag>();
-  version.notes = reader.text<NoteText::capacity>();
+  version.notes = reader.text<DetailText::capacity>();
   if (reader.failed()) return Status::failure(ErrorCode::Truncated, what);
   if (lifecycle > static_cast<std::uint8_t>(LifecycleState::Failed)) {
     return Status::failure(ErrorCode::Corrupt, "durable runtime component has an impossible lifecycle");
@@ -254,7 +234,7 @@ void write_protocol(ByteWriter& writer, const ProtocolDescriptor& descriptor) {
   writer.u8(static_cast<std::uint8_t>(descriptor.unknown_messages));
   writer.u8(static_cast<std::uint8_t>(descriptor.provenance));
   writer.generation(descriptor.evidence);
-  writer.text(descriptor.notes.view(), NoteText::capacity);
+  writer.text(descriptor.notes.view(), DetailText::capacity);
   writer.u32(static_cast<std::uint32_t>(descriptor.messages.size()));
   for (const auto& message : descriptor.messages) {
     writer.ident(message.id);
@@ -279,7 +259,7 @@ Status read_protocol(ByteReader& reader, ProtocolDescriptor& descriptor) {
   const std::uint8_t unknown_messages = reader.u8();
   const std::uint8_t provenance = reader.u8();
   descriptor.evidence = reader.generation<EvidenceGenerationTag>();
-  descriptor.notes = reader.text<NoteText::capacity>();
+  descriptor.notes = reader.text<DetailText::capacity>();
   if (reader.failed()) return Status::failure(ErrorCode::Truncated, what);
   if (unknown_fields > static_cast<std::uint8_t>(UnknownFieldPolicy::Preserve) ||
       unknown_messages > static_cast<std::uint8_t>(UnknownMessagePolicy::Ignore) ||
@@ -325,7 +305,7 @@ void write_schema(ByteWriter& writer, const SchemaDescriptor& descriptor) {
   writer.u8(static_cast<std::uint8_t>(descriptor.integrity));
   writer.u8(static_cast<std::uint8_t>(descriptor.provenance));
   writer.generation(descriptor.evidence);
-  writer.text(descriptor.notes.view(), NoteText::capacity);
+  writer.text(descriptor.notes.view(), DetailText::capacity);
   writer.u32(static_cast<std::uint32_t>(descriptor.fields.size()));
   for (const auto& field : descriptor.fields) {
     writer.ident(field.id);
@@ -352,7 +332,7 @@ Status read_schema(ByteReader& reader, SchemaDescriptor& descriptor) {
   const std::uint8_t integrity = reader.u8();
   const std::uint8_t provenance = reader.u8();
   descriptor.evidence = reader.generation<EvidenceGenerationTag>();
-  descriptor.notes = reader.text<NoteText::capacity>();
+  descriptor.notes = reader.text<DetailText::capacity>();
   if (reader.failed()) return Status::failure(ErrorCode::Truncated, what);
   if (canonicalization > static_cast<std::uint8_t>(CanonicalizationRule::FixedFieldOrderStableEncoding) ||
       integrity > static_cast<std::uint8_t>(IntegritySemantics::ChecksumAndSchemaBinding) ||
@@ -454,7 +434,7 @@ void write_gate(ByteWriter& writer, const FeatureGate& gate) {
   writer.generation(gate.enabled_at);
   writer.u8(static_cast<std::uint8_t>(gate.provenance));
   writer.generation(gate.evidence);
-  writer.text(gate.notes.view(), NoteText::capacity);
+  writer.text(gate.notes.view(), DetailText::capacity);
 }
 
 Status read_gate(ByteReader& reader, FeatureGate& gate) {
@@ -472,7 +452,7 @@ Status read_gate(ByteReader& reader, FeatureGate& gate) {
   gate.enabled_at = reader.generation<StageGenerationTag>();
   const std::uint8_t provenance = reader.u8();
   gate.evidence = reader.generation<EvidenceGenerationTag>();
-  gate.notes = reader.text<NoteText::capacity>();
+  gate.notes = reader.text<DetailText::capacity>();
   if (reader.failed()) return Status::failure(ErrorCode::Truncated, what);
   if (aspect >= kCompatAspectCount || outcome >= kCompatOutcomeCount ||
       provenance > static_cast<std::uint8_t>(EvidenceClass::Unsupported)) {
@@ -770,6 +750,40 @@ Status read_worker_record(ByteReader& reader, WorkerRecord& record) {
   return Status::ok();
 }
 
+void write_pending_action(ByteWriter& writer, const PendingAction& action) {
+  writer.u64(action.action_id);
+  writer.ident(action.plan);
+  writer.ident(action.worker);
+  writer.generation(action.boot);
+  writer.ident(action.migration);
+  writer.generation(action.migration_generation);
+  writer.generation(action.source);
+  writer.generation(action.target);
+  writer.u8(static_cast<std::uint8_t>(action.state));
+  writer.generation(action.stage);
+  writer.text(action.detail.view(), NoteText::capacity);
+}
+
+Status read_pending_action(ByteReader& reader, PendingAction& action) {
+  const char* what = "durable pending action is malformed";
+  action.action_id = reader.u64();
+  action.plan = reader.ident<EvolutionPlanIdTag, 63>();
+  action.worker = reader.ident<WorkerIdTag, 63>();
+  action.boot = reader.generation<WorkerBootIdTag>();
+  action.migration = reader.ident<MigrationIdTag, 63>();
+  action.migration_generation = reader.generation<MigrationGenerationTag>();
+  action.source = reader.generation<SchemaGenerationTag>();
+  action.target = reader.generation<SchemaGenerationTag>();
+  const std::uint8_t state = reader.u8();
+  action.stage = reader.generation<StageGenerationTag>();
+  action.detail = reader.text<NoteText::capacity>();
+  if (reader.failed()) return Status::failure(ErrorCode::Truncated, what);
+  if (state > static_cast<std::uint8_t>(ActionState::Abandoned)) return Status::failure(ErrorCode::Corrupt, what);
+  action.state = static_cast<ActionState>(state);
+  if (!action.is_outstanding()) return Status::failure(ErrorCode::Corrupt, what);
+  return Status::ok();
+}
+
 // Cross-section consistency that no single record can check on its own.
 Status validate_cross_section(const DurableState& state) {
   std::map<std::pair<RuntimeComponentId, std::uint64_t>, bool> retired;
@@ -806,6 +820,12 @@ Status validate_cross_section(const DurableState& state) {
     }
     if (record.irreversible && record.rollback_available) {
       return Status::failure(ErrorCode::Corrupt, "irreversible migration claims rollback availability");
+    }
+  }
+  for (const auto& action : state.pending_actions) {
+    if (!action.is_outstanding()) continue;
+    if (state.plans.find(action.plan) == state.plans.end() || action.worker.empty() || !action.boot.is_set()) {
+      return Status::failure(ErrorCode::Corrupt, "pending action names no plan or no worker incarnation");
     }
   }
   for (const auto& record : state.rollbacks) {
@@ -859,6 +879,10 @@ Status DurableState::validate() const {
   }
   if (workers.size() > limits::kWorkers) {
     return Status::failure(ErrorCode::Corrupt, "worker table exceeds the bound");
+  }
+  if (retirements.size() > limits::kRetiredGenerations || stage_history.size() > limits::kStageHistory ||
+      pending_actions.size() > limits::kMigrationRecords) {
+    return Status::failure(ErrorCode::Corrupt, "retirement table, stage history or action ledger exceeds the bound");
   }
   if (matrix.generation() != matrix_generation) {
     return Status::failure(ErrorCode::Corrupt, "matrix generation disagrees with the compatibility matrix");
@@ -939,6 +963,16 @@ Status DurableStore::encode(const DurableState& state, std::string& out) {
 
   body.u32(static_cast<std::uint32_t>(state.stage_history.size()));
   for (const auto& record : state.stage_history) write_stage_record(body, record);
+  // The ledger is written only while something is outstanding: the image is
+  // otherwise the one earlier builds wrote, and theirs still load.
+  std::uint32_t outstanding = 0;
+  for (const auto& action : state.pending_actions) outstanding += action.is_outstanding() ? 1u : 0u;
+  if (outstanding > 0) {
+    body.u32(outstanding);
+    for (const auto& action : state.pending_actions) {
+      if (action.is_outstanding()) write_pending_action(body, action);
+    }
+  }
 
   const std::string_view body_view = body.view();
   if (body_view.size() > limits::kStateFileBytes) {
@@ -1149,6 +1183,19 @@ Status DurableStore::decode(std::string_view bytes, DurableState& out) {
     temp.stage_history.push_back(record);
   }
 
+  if (!body_reader.at_end()) {
+    const std::uint32_t action_count = body_reader.u32();
+    if (body_reader.failed()) return Status::failure(ErrorCode::Truncated, what);
+    if (action_count == 0 || action_count > limits::kMigrationRecords) {
+      return Status::failure(ErrorCode::Corrupt, what);
+    }
+    for (std::uint32_t i = 0; i < action_count; ++i) {
+      PendingAction action;
+      status = read_pending_action(body_reader, action);
+      if (status.is_failure()) return status;
+      temp.pending_actions.push_back(action);
+    }
+  }
   if (!body_reader.at_end()) {
     return Status::failure(ErrorCode::Corrupt, "durable state body has trailing bytes");
   }

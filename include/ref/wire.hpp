@@ -6,6 +6,7 @@
 // length, integrity, then generations, epochs and boot identity.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -291,6 +292,10 @@ class TcpConnection {
 
   [[nodiscard]] bool valid() const noexcept;
   void close() noexcept;
+  // Ends the traffic in both directions and wakes a thread that is blocked in a
+  // send or receive on this connection. The socket itself stays open until
+  // close(), so this is the only call allowed while other threads use it.
+  void interrupt() noexcept;
   void set_no_delay() noexcept;
 
   [[nodiscard]] Status send_all(std::string_view bytes);
@@ -313,12 +318,13 @@ class TcpListener {
 
   [[nodiscard]] Status open(const std::string& bind_host, std::uint16_t port);
   [[nodiscard]] Status accept(TcpConnection& out);
+  // May be called while another thread is blocked in accept(), which then fails.
   void close() noexcept;
   [[nodiscard]] bool valid() const noexcept;
   [[nodiscard]] std::uint16_t port() const noexcept { return port_; }
 
  private:
-  std::uintptr_t handle_{static_cast<std::uintptr_t>(~0ull)};
+  std::atomic<std::uintptr_t> handle_{static_cast<std::uintptr_t>(~0ull)};
   std::uint16_t port_{0};
 };
 

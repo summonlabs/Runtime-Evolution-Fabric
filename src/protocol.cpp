@@ -208,8 +208,8 @@ NegotiationResult ProtocolNegotiator::negotiate(const NegotiationRequest& reques
                                          ? std::min(request.preferred, request.local_supported.highest())
                                          : request.local_supported.highest();
 
-  for (std::uint8_t i = 0; i < request.local_supported.size(); ++i) {
-    const ProtocolGeneration candidate = request.local_supported.at(i);
+  for (std::uint8_t i = request.local_supported.size(); i > 0; --i) {
+    const ProtocolGeneration candidate = request.local_supported.at(static_cast<std::uint8_t>(i - 1));
     if (candidate > ceiling) continue;
     if (!request.peer_supported.contains(candidate)) continue;
     if (request.required_minimum.is_set() && candidate < request.required_minimum) continue;
@@ -263,8 +263,11 @@ NegotiationResult ProtocolNegotiator::negotiate(const NegotiationRequest& reques
     return result;
   }
 
-  const ProtocolGeneration highest_common =
-      std::min(request.local_supported.highest(), request.peer_supported.highest());
+  ProtocolGeneration highest_common = chosen;
+  for (std::uint8_t i = 0; i < request.local_supported.size(); ++i) {
+    const ProtocolGeneration candidate = request.local_supported.at(i);
+    if (request.peer_supported.contains(candidate)) highest_common = std::max(highest_common, candidate);
+  }
   downgraded = chosen < highest_common;
 
   OperationClass operation = OperationClass::ReadOnly;

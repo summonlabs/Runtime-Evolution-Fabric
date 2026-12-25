@@ -3,6 +3,20 @@
 #include <cstring>
 #include <string>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+#if defined(_MSC_VER)
+#include <crtdbg.h>
+#include <cstdlib>
+#endif
+
 namespace reftest {
 
 int g_checks = 0;
@@ -86,4 +100,28 @@ int run_all(int argc, char** argv, const char* binary_name) {
 
 }  // namespace reftest
 
-int main(int argc, char** argv) { return ::reftest::run_all(argc, argv, "ref_tests"); }
+namespace {
+
+// An assertion or an abort ends the run with a message, never with a dialog that
+// waits for somebody to close it. Child processes inherit the error mode.
+void report_failures_without_dialogs() {
+#if defined(_WIN32)
+  SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+#endif
+#if defined(_MSC_VER)
+  _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#if defined(_DEBUG)
+  for (const int type : {_CRT_WARN, _CRT_ERROR, _CRT_ASSERT}) {
+    _CrtSetReportMode(type, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(type, _CRTDBG_FILE_STDERR);
+  }
+#endif
+#endif
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  report_failures_without_dialogs();
+  return ::reftest::run_all(argc, argv, "ref_tests");
+}

@@ -22,8 +22,12 @@ int main(int argc, char** argv) {
   ref::cli::Arguments arguments(argc, argv);
   ref::CoordinatorConfig config;
   config.bind_host = arguments.get("host", "127.0.0.1");
-  config.port = static_cast<std::uint16_t>(arguments.number("port", 0));
+  config.port = arguments.port();
   config.state_path = arguments.get("state");
+  if (!arguments.invalid().empty()) {
+    std::fprintf(stderr, "refcoordinator: --%s has an invalid value\n", arguments.invalid().c_str());
+    return 2;
+  }
 
   ref::EvolutionCoordinator coordinator(config);
   const ref::Status started = coordinator.start();

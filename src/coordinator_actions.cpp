@@ -110,13 +110,9 @@ CommandResult EvolutionCoordinator::command_request_drain(const PeerIdentity& pe
     std::uint64_t marked = 0;
     for (auto& [id, worker] : live_workers_) {
       (void)id;
-      if (worker.component != component || worker.generation != generation) continue;
+      if (worker.component != component || worker.generation != generation || !worker.active) continue;
       worker.draining = true;
       ++marked;
-    }
-    const Status dispatched = dispatch_drain_locked(component, generation);
-    if (dispatched.is_failure() && dispatched.code() != ErrorCode::NotFound) {
-      return failure_json(dispatched);
     }
     refresh_worker_authority_locked(component);
     durable_.evidence_generation = durable_.evidence_generation.next();
@@ -136,29 +132,47 @@ CommandResult EvolutionCoordinator::command_request_drain(const PeerIdentity& pe
   const Status stored = persist(encoded);
   if (stored.is_failure()) return failure_json(stored);
   scope.commit();
+  // The workers are told only now: a drain that could not be recorded must not
+  // be carried out.
+  internal::StateLockGuard guard(state_mutex_, state_lock_owner_);
+  (void)dispatch_drain_locked(component, generation);
   return result;
 }
 
 // ---------------------------------------------------------------------------
 // Migration
 // ---------------------------------------------------------------------------
-Status EvolutionCoordinator::dispatch_migration_locked(const EvolutionPlan& plan, const WorkerId& worker,
-                                                       const WorkerBootId& boot) {
-  for (const auto& action : pending_actions_) {
-    if (action.plan == plan.id && action.worker == worker && action.state != ActionState::Acknowledged &&
-        action.state != ActionState::Abandoned) {
+bool EvolutionCoordinator::migration_is_irreversible_locked(SchemaGeneration source, SchemaGeneration target) const {
+  // The rule the migrator itself applies: no transform leads back, or the target
+  // carries a field that cannot be reconstructed.
+  const SchemaDescriptor* descriptor = durable_.schemas.find(component_state_schema_id(), target);
+  return !StateMigrator::transform_supported(component_state_schema_id(), target, source) ||
+         (descriptor != nullptr && descriptor->has_irreversible_field());
+}
+
+Status EvolutionCoordinator::register_migration_locked(const EvolutionPlan& plan, const LiveWorker& worker) {
+  auto& actions = durable_.pending_actions;
+  for (const auto& action : actions) {
+    if (action.plan == plan.id && action.worker == worker.worker && action.is_outstanding()) {
       return Status::failure(ErrorCode::Conflict,
                              "a migration action for this plan and worker is already outstanding");
     }
   }
-  if (pending_actions_.size() >= limits::kMigrationRecords) {
+  if (actions.size() >= limits::kMigrationRecords) {
+    // Only what is outstanding counts against the bound.
+    actions.erase(std::remove_if(actions.begin(), actions.end(),
+                                 [](const PendingAction& action) { return !action.is_outstanding(); }),
+                  actions.end());
+  }
+  if (actions.size() >= limits::kMigrationRecords) {
     return Status::failure(ErrorCode::LimitExceeded, "pending action bound reached");
   }
+
   PendingAction action;
   action.action_id = ++action_counter_;
   action.plan = plan.id;
-  action.worker = worker;
-  action.boot = boot;
+  action.worker = worker.worker;
+  action.boot = worker.boot;
   action.migration = plan.migration;
   action.migration_generation = plan.migration_generation;
   action.source = plan.migration_source;
@@ -166,41 +180,51 @@ Status EvolutionCoordinator::dispatch_migration_locked(const EvolutionPlan& plan
   action.state = ActionState::Registered;
   action.stage = plan.stage_generation;
   action.detail = NoteText::from_valid("migration attempt registered before dispatch");
-  pending_actions_.push_back(action);
+  actions.push_back(action);
+  return Status::ok();
+}
+
+Status EvolutionCoordinator::dispatch_migration_locked(std::uint64_t action_id) {
+  auto& actions = durable_.pending_actions;
+  const auto stored = std::find_if(actions.begin(), actions.end(),
+                                   [action_id](const PendingAction& action) { return action.action_id == action_id; });
+  const EvolutionPlan* plan = stored == actions.end() ? nullptr : plan_locked(stored->plan);
+  if (plan == nullptr) return Status::failure(ErrorCode::Internal, "registered migration attempt is gone");
 
   WireMessage payload;
-  (void)payload.set_ident(FieldId::from_valid("plan"), plan.id);
-  (void)payload.set_ident(FieldId::from_valid("worker"), worker);
-  (void)payload.set_generation(FieldId::from_valid("boot"), boot);
-  (void)payload.set_ident(FieldId::from_valid("migration"), plan.migration);
-  (void)payload.set_generation(FieldId::from_valid("migration_generation"), plan.migration_generation);
-  (void)payload.set_generation(FieldId::from_valid("source"), plan.migration_source);
-  (void)payload.set_generation(FieldId::from_valid("target"), plan.migration_target);
-  (void)payload.set_u64(FieldId::from_valid("action_id"), action.action_id);
-  const SchemaDescriptor* target_schema =
-      durable_.schemas.find(component_state_schema_id(), plan.migration_target);
-  const bool irreversible = target_schema != nullptr &&
-                            (target_schema->has_irreversible_field() ||
-                             !target_schema->reverse_migration_to.is_set());
-  (void)payload.set_bool(FieldId::from_valid("irreversible"), irreversible);
-  Frame frame;
-  frame.header.type = MessageType::RequestMigration;
-  frame.header.runtime_generation = plan.candidate_generation;
-  frame.header.protocol_generation = plan.protocol_generation;
-  frame.header.schema_generation = plan.schema_generation;
-  frame.header.coordinator_epoch = durable_.coordinator_epoch;
-  frame.header.evolution_epoch = plan.epoch;
-  frame.header.boot = boot;
-  const Status sent = send_to_worker_locked(worker, MessageType::RequestMigration, payload, frame);
-  auto& stored = pending_actions_.back();
+  (void)payload.set_ident(FieldId::from_valid("plan"), stored->plan);
+  (void)payload.set_ident(FieldId::from_valid("worker"), stored->worker);
+  (void)payload.set_generation(FieldId::from_valid("boot"), stored->boot);
+  (void)payload.set_ident(FieldId::from_valid("migration"), stored->migration);
+  (void)payload.set_generation(FieldId::from_valid("migration_generation"), stored->migration_generation);
+  (void)payload.set_generation(FieldId::from_valid("source"), stored->source);
+  (void)payload.set_generation(FieldId::from_valid("target"), stored->target);
+  (void)payload.set_u64(FieldId::from_valid("action_id"), stored->action_id);
+  (void)payload.set_bool(FieldId::from_valid("irreversible"),
+                         migration_is_irreversible_locked(stored->source, stored->target));
+
+  Status sent = Status::failure(ErrorCode::NotFound, "worker is not live any more");
+  const auto live = live_workers_.find(stored->worker);
+  if (live != live_workers_.end() && live->second.boot == stored->boot) {
+    Frame frame;
+    frame.header.type = MessageType::RequestMigration;
+    frame.header.runtime_generation = plan->candidate_generation;
+    // The generation of the session: a worker refuses a frame above it.
+    frame.header.protocol_generation = live->second.negotiated_protocol;
+    frame.header.schema_generation = plan->schema_generation;
+    frame.header.coordinator_epoch = durable_.coordinator_epoch;
+    frame.header.evolution_epoch = plan->epoch;
+    frame.header.boot = stored->boot;
+    sent = send_to_worker_locked(stored->worker, MessageType::RequestMigration, payload, frame);
+  }
   if (sent.is_failure()) {
     // Submission failed: the outcome is ambiguous, never assumed.
-    stored.state = ActionState::OutcomeUnknown;
-    stored.detail = NoteText::from_valid("dispatch failed; outcome unknown and not retried automatically");
+    stored->state = ActionState::OutcomeUnknown;
+    stored->detail = NoteText::from_valid("dispatch failed; outcome unknown and not retried automatically");
     return Status::failure(ErrorCode::OutcomeUnknown,
                            "migration dispatch failed; the attempt is recorded as OUTCOME_UNKNOWN");
   }
-  stored.state = ActionState::Dispatched;
+  stored->state = ActionState::Dispatched;
   return Status::ok();
 }
 
@@ -208,11 +232,13 @@ CommandResult EvolutionCoordinator::command_request_migration(const PeerIdentity
                                                               const EvolutionPlanId& plan_id) {
   std::string encoded;
   CommandResult result;
-  // Serialized with the other commands, but never undone: the attempt this
-  // registers is an external side effect in flight and stays on the ledger.
+  std::uint64_t action_id = 0;
+  // The attempt is recorded durably before it is dispatched. From then on it is
+  // never undone: it is an external side effect in flight.
   CommandScope scope(*this);
   {
     internal::StateLockGuard guard(state_mutex_, state_lock_owner_);
+    scope.begin_locked();
     const Status authorized = validate_operator(peer);
     if (authorized.is_failure()) return failure_json(authorized);
     EvolutionPlan* plan = mutable_plan_locked(plan_id);
@@ -232,42 +258,45 @@ CommandResult EvolutionCoordinator::command_request_migration(const PeerIdentity
       return failure_json(Status::failure(ErrorCode::NotFound, "migration target schema generation is unknown"));
     }
     // Pick a live candidate worker that currently holds mutation authority.
-    const WorkerId* chosen = nullptr;
-    WorkerBootId chosen_boot{};
+    const LiveWorker* chosen = nullptr;
     for (const auto& [id, worker] : live_workers_) {
+      (void)id;
       if (worker.component != plan->component) continue;
       if (worker.generation != plan->candidate_generation) continue;
-      if (!worker.active || worker.fenced) continue;
+      if (!worker.active || worker.fenced || worker.draining) continue;
       if (!permits_mutation(worker.operation)) continue;
-      chosen = &id;
-      chosen_boot = worker.boot;
+      chosen = &worker;
       break;
     }
     if (chosen == nullptr) {
       return failure_json(Status::failure(
           ErrorCode::NotFound, "no candidate worker currently holds mutation authority for this migration"));
     }
-    const Status dispatched = dispatch_migration_locked(*plan, *chosen, chosen_boot);
+    const Status registered = register_migration_locked(*plan, *chosen);
+    if (registered.is_failure()) return failure_json(registered);
+    action_id = action_counter_;
     const Status encoded_status = encode_locked(encoded);
     if (encoded_status.is_failure()) return failure_json(encoded_status);
-    if (dispatched.is_failure()) {
-      result = failure_json(dispatched);
-      result.explanation.push_back("attempt recorded; outcome unknown outcomes require reconciliation");
-    } else {
-      JsonWriter writer;
-      writer.begin_object();
-      writer.field("status", "OK");
-      writer.field("plan", plan->id.view());
-      writer.field("worker", chosen->view());
-      writer.field_generation("migration_generation", plan->migration_generation);
-      writer.field_generation("source", plan->migration_source);
-      writer.field_generation("target", plan->migration_target);
-      writer.end_object();
-      result = ok_json(writer.str(), "migration dispatched; completion is required before authority advances");
-    }
+    JsonWriter writer;
+    writer.begin_object();
+    writer.field("status", "OK");
+    writer.field("plan", plan->id.view());
+    writer.field("worker", chosen->worker.view());
+    writer.field_generation("migration_generation", plan->migration_generation);
+    writer.field_generation("source", plan->migration_source);
+    writer.field_generation("target", plan->migration_target);
+    writer.end_object();
+    result = ok_json(writer.str(), "migration dispatched; completion is required before authority advances");
   }
   const Status stored = persist(encoded);
   if (stored.is_failure()) return failure_json(stored);
+  scope.commit();
+  internal::StateLockGuard guard(state_mutex_, state_lock_owner_);
+  const Status dispatched = dispatch_migration_locked(action_id);
+  if (dispatched.is_failure()) {
+    result = failure_json(dispatched);
+    result.explanation.push_back("attempt recorded; outcome unknown outcomes require reconciliation");
+  }
   return result;
 }
 
@@ -275,7 +304,9 @@ Status EvolutionCoordinator::dispatch_drain_locked(const RuntimeComponentId& com
                                                    RuntimeGeneration generation) {
   bool any = false;
   for (const auto& [id, worker] : live_workers_) {
-    if (worker.component != component || worker.generation != generation) continue;
+    // A worker that has drained is not asked again: it could only repeat its
+    // completion, and a repeated completion is refused.
+    if (worker.component != component || worker.generation != generation || !worker.active) continue;
     any = true;
     WireMessage payload;
     (void)payload.set_ident(FieldId::from_valid("component"), component);
@@ -317,6 +348,12 @@ CommandResult EvolutionCoordinator::command_request_rollback(const PeerIdentity&
     if (plan->stage == RolloutStage::RolledBack) {
       return failure_json(Status::failure(ErrorCode::Conflict, "plan has already been rolled back"));
     }
+    const EvolutionPlan* in_progress = active_plan_locked(plan->component);
+    if (in_progress != nullptr && in_progress != plan && !plan->superseded) {
+      // The later plan evolves away from the generation this one brought in.
+      return failure_json(Status::failure(ErrorCode::StalePlan,
+                                          "a later evolution plan of the component is in progress"));
+    }
     const RuntimeComponentVersion* target =
         durable_.components.find(plan->component, plan->rollback_target);
     // Authority can only return to a generation that has a process to take
@@ -326,7 +363,7 @@ CommandResult EvolutionCoordinator::command_request_rollback(const PeerIdentity&
       for (const auto& [id, worker] : live_workers_) {
         (void)id;
         if (worker.component == plan->component && worker.generation == plan->rollback_target &&
-            worker.active && !worker.fenced) {
+            worker.active && !worker.fenced && !worker.draining) {
           target_available = true;
           break;
         }
@@ -384,10 +421,7 @@ CommandResult EvolutionCoordinator::command_request_rollback(const PeerIdentity&
                                                                           : assessment.explanation.back());
 
     if (!assessment.is_allowed()) {
-      if (durable_.rollbacks.size() >= limits::kRollbackRecords) {
-        return failure_json(Status::failure(ErrorCode::LimitExceeded, "rollback history bound reached"));
-      }
-      durable_.rollbacks.push_back(record);
+      record_rollback_locked(record);
       const Status encoded_status = encode_locked(encoded);
       if (encoded_status.is_failure()) return failure_json(encoded_status);
       result = failure_json(assessment.status);
@@ -440,10 +474,6 @@ CommandResult EvolutionCoordinator::command_request_rollback(const PeerIdentity&
       }
       if (transition.is_failure()) return failure_json(transition);
     }
-    const Status dispatched = dispatch_rollback_state_locked(*plan, WorkerId{}, WorkerBootId{});
-    if (dispatched.is_failure() && dispatched.code() != ErrorCode::NotFound) {
-      return failure_json(dispatched);
-    }
     plan->stage = RolloutStage::RolledBack;
     plan->rollback_generation = request.generation;
     plan->new_writer_enabled = false;
@@ -465,7 +495,7 @@ CommandResult EvolutionCoordinator::command_request_rollback(const PeerIdentity&
     record.outcome = RollbackOutcome::Committed;
     record.recorded_at = plan->stage_generation;
     record.detail = DetailText::from_valid("rollback committed");
-    if (durable_.rollbacks.size() < limits::kRollbackRecords) durable_.rollbacks.push_back(record);
+    record_rollback_locked(record);
     ++stats_.rollbacks_committed;
     refresh_worker_authority_locked(plan->component);
     durable_.evidence_generation = durable_.evidence_generation.next();
@@ -486,25 +516,49 @@ CommandResult EvolutionCoordinator::command_request_rollback(const PeerIdentity&
   const Status stored = persist(encoded);
   if (stored.is_failure()) return failure_json(stored);
   scope.commit();
+  internal::StateLockGuard guard(state_mutex_, state_lock_owner_);
+  const EvolutionPlan* rolled_back = plan_locked(plan_id);
+  if (rolled_back != nullptr) dispatch_rollback_state_locked(*rolled_back);
   return result;
 }
 
-Status EvolutionCoordinator::dispatch_rollback_state_locked(const EvolutionPlan& plan, const WorkerId& worker,
-                                                            const WorkerBootId& boot) {
-  WireMessage payload;
-  (void)payload.set_ident(FieldId::from_valid("plan"), plan.id);
-  (void)payload.set_generation(FieldId::from_valid("target_schema"), plan.migration_source);
-  (void)payload.set_ident(FieldId::from_valid("worker"), worker);
-  (void)payload.set_generation(FieldId::from_valid("boot"), boot);
-  Frame frame;
-  frame.header.type = MessageType::RequestRollback;
-  frame.header.runtime_generation = plan.rollback_target;
-  frame.header.protocol_generation = plan.protocol_generation;
-  frame.header.schema_generation = plan.migration_source;
-  frame.header.coordinator_epoch = durable_.coordinator_epoch;
-  frame.header.evolution_epoch = plan.epoch;
-  if (worker.empty()) return Status::failure(ErrorCode::NotFound, "no worker session to notify");
-  return send_to_worker_locked(worker, MessageType::RequestRollback, payload, frame);
+void EvolutionCoordinator::record_rollback_locked(const RollbackRecord& record) {
+  // At the bound the oldest refused attempt makes room, so that refusals can
+  // never keep a rollback that was carried out from being recorded.
+  auto& history = durable_.rollbacks;
+  if (history.size() >= limits::kRollbackRecords) {
+    const auto refused = std::find_if(history.begin(), history.end(), [](const RollbackRecord& entry) {
+      return entry.outcome != RollbackOutcome::Committed;
+    });
+    history.erase(refused == history.end() ? history.begin() : refused);
+  }
+  history.push_back(record);
+}
+
+void EvolutionCoordinator::dispatch_rollback_state_locked(const EvolutionPlan& plan) {
+  // The rollback was permitted because the migrated state can go back, so the
+  // workers that may have migrated theirs are told to restore it.
+  const bool migrated = std::any_of(
+      durable_.migrations.begin(), durable_.migrations.end(),
+      [&plan](const MigrationRecord& record) { return record.plan == plan.id && record.rollback_available; });
+  if (!migrated) return;
+  for (const auto& [id, worker] : live_workers_) {
+    if (worker.component != plan.component || worker.generation != plan.candidate_generation || worker.fenced) continue;
+    WireMessage payload;
+    (void)payload.set_ident(FieldId::from_valid("plan"), plan.id);
+    (void)payload.set_generation(FieldId::from_valid("target_schema"), plan.migration_source);
+    (void)payload.set_ident(FieldId::from_valid("worker"), id);
+    (void)payload.set_generation(FieldId::from_valid("boot"), worker.boot);
+    Frame frame;
+    frame.header.type = MessageType::RequestRollback;
+    frame.header.runtime_generation = worker.generation;
+    frame.header.protocol_generation = worker.negotiated_protocol;
+    frame.header.schema_generation = plan.migration_source;
+    frame.header.coordinator_epoch = durable_.coordinator_epoch;
+    frame.header.evolution_epoch = epoch_for_locked(plan.component);
+    frame.header.boot = worker.boot;
+    (void)send_to_worker_locked(id, MessageType::RequestRollback, payload, frame);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -572,9 +626,17 @@ CommandResult EvolutionCoordinator::command_request_retirement(const PeerIdentit
         plan->rollback_target != generation;
     preconditions.checkpoints_retained = true;
     for (const auto& record : durable_.migrations) {
-      if (record.plan.empty()) continue;
       if (plan != nullptr && record.plan != plan->id) continue;
-      if (record.irreversible && !record.rollback_metadata_preserved) preconditions.checkpoints_retained = false;
+      const EvolutionPlan* owner = plan_locked(record.plan);
+      if (owner == nullptr || owner->component != component) continue;  // another component's state
+      if (!record.irreversible || record.rollback_metadata_preserved) continue;
+      // An irreversible migration reports no rollback metadata. Its checkpoint is
+      // retained when the generation that ran it declares that it writes one: a
+      // migration that cannot write it fails.
+      const RuntimeComponentVersion* migrated_by = durable_.components.find(component, record.runtime_generation);
+      const MigrationCapability* capability =
+          migrated_by != nullptr ? migrated_by->find_migration(record.source, record.target) : nullptr;
+      if (capability == nullptr || !capability->preserves_rollback_metadata) preconditions.checkpoints_retained = false;
     }
     const RetirementAssessment assessment = evaluate_retirement(preconditions);
     if (!assessment.allowed) {
@@ -683,6 +745,7 @@ CommandResult EvolutionCoordinator::command_supersede_plan(const PeerIdentity& p
     record.coordinator_epoch = durable_.coordinator_epoch;
     record.evidence = durable_.evidence_generation;
     record.note = NoteText::from_valid("plan superseded; late completions are rejected");
+    refresh_worker_authority_locked(plan->component);
     plan->history.push_back(record);
     durable_.stage_history.push_back(record);
     if (durable_.stage_history.size() > limits::kStageHistory) {
@@ -722,6 +785,11 @@ CommandResult EvolutionCoordinator::command_request_lifecycle(const PeerIdentity
     if (authorized.is_failure()) return failure_json(authorized);
     if (component.empty() || !generation.is_set()) {
       return failure_json(Status::failure(ErrorCode::InvalidArgument, "lifecycle change requires a generation"));
+    }
+    if (next == LifecycleState::Retired) {
+      // RETIRED has preconditions, a durable record and fences of its own.
+      return failure_json(Status::failure(ErrorCode::Conflict,
+                                          "a generation is retired by a retirement request, not by a lifecycle change"));
     }
     const RuntimeComponentVersion* version = durable_.components.find(component, generation);
     if (version == nullptr) {
@@ -783,7 +851,7 @@ CommandResult EvolutionCoordinator::command_fence(const PeerIdentity& peer, cons
     FencedBoot record;
     record.worker = worker;
     record.boot = boot;
-    record.reason = NoteText::from_valid(reason);
+    record.reason = FixedText<limits::kTextBytes>::from_valid(reason);  // clipped, never dropped
     record.fenced_at = durable_.stage_generation;
     // The fence names one incarnation. A newer incarnation of the same worker
     // that has registered since is a different boot and is left alone.
@@ -913,7 +981,7 @@ CommandResult EvolutionCoordinator::command_publish_completion(const PeerIdentit
           Status::failure(ErrorCode::StalePlan, "plan is superseded; late completion is rejected"));
     }
     PendingAction* action = nullptr;
-    for (auto& candidate : pending_actions_) {
+    for (auto& candidate : durable_.pending_actions) {
       if (candidate.plan != plan_id) continue;
       if (candidate.worker != peer.worker) continue;
       if (candidate.state == ActionState::Acknowledged || candidate.state == ActionState::Abandoned) continue;
@@ -953,6 +1021,11 @@ CommandResult EvolutionCoordinator::command_publish_completion(const PeerIdentit
     const bool completed = migration_outcome == MigrationOutcome::Committed ||
                            migration_outcome == MigrationOutcome::RollbackAvailable ||
                            migration_outcome == MigrationOutcome::Irreversible;
+    if (completed && migration_is_irreversible_locked(action->source, action->target)) {
+      // Whether there is a way back is a property of the migration. A worker that
+      // reports it as merely committed crosses the barrier all the same.
+      migration_outcome = MigrationOutcome::Irreversible;
+    }
     action->state = ActionState::Acknowledged;
     if (completed) {
       MigrationRecord record;
@@ -982,7 +1055,7 @@ CommandResult EvolutionCoordinator::command_publish_completion(const PeerIdentit
       }
       ++stats_.migrations_committed;
     }
-    if (!plan->history.empty()) plan->history.back().completed = true;
+    if (completed && !plan->history.empty()) plan->history.back().completed = true;
     ++stats_.completions_accepted;
     durable_.evidence_generation = durable_.evidence_generation.next();
     const Status encoded_status = encode_locked(encoded);
@@ -1018,6 +1091,11 @@ CommandResult EvolutionCoordinator::command_negotiate(const PeerIdentity& peer,
   request.local_supported = local;
   request.peer_supported = supported;
   request.required_minimum = ProtocolGeneration::from_raw(1);
+  const RuntimeComponentVersion* version = durable_.components.find(peer.component, peer.runtime_generation);
+  if (version != nullptr) {
+    request.required_minimum = std::max(request.required_minimum, version->protocols.minimum_safety);
+  }
+  if (!peer.is_operator) request.preferred = protocol_ceiling_locked(peer.component, peer.runtime_generation);
   ProtocolNegotiator negotiator(&durable_.protocols);
   const NegotiationResult negotiation = negotiator.negotiate(request);
   if (!negotiation.is_ok()) {
@@ -1026,7 +1104,8 @@ CommandResult EvolutionCoordinator::command_negotiate(const PeerIdentity& peer,
     return result;
   }
   const OperationClass operation =
-      derive_operation_class_locked(peer.component, peer.runtime_generation, negotiation.chosen);
+      peer.is_operator ? OperationClass::FullMutation
+                       : derive_operation_class_locked(peer.component, peer.runtime_generation, negotiation.chosen);
   if (negotiation.chosen < peer.agreed_protocol) {
     return failure_json(Status::failure(ErrorCode::Unauthorized,
                                         "protocol downgrade below the session's agreed generation is refused"));
@@ -1045,6 +1124,8 @@ CommandResult EvolutionCoordinator::command_negotiate(const PeerIdentity& peer,
   CommandResult result;
   result.status = Status::ok();
   result.json = writer.str();
+  (void)result.fields.set_generation(field_id("negotiated_protocol"), negotiation.chosen);
+  (void)result.fields.set_text(field_id("operation_class"), to_string(operation));
   result.explanation = negotiation.explanation;
   return result;
 }

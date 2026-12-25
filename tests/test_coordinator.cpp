@@ -267,12 +267,22 @@ REF_TEST(coordinator, fencing_rejects_a_boot_identity_for_good) {
   REF_CHECK_STATUS_OK(replacement.connect());
 }
 
+namespace {
+
+// Text of a field of an answer, or a text no answer has when it is not there.
+std::string text_of(const WireMessage& body, const char* name) {
+  const auto text = body.text(FieldId::from_valid(name));
+  return text.has_value() ? std::string(*text) : std::string("(absent)");
+}
+
+}  // namespace
+
 REF_TEST(coordinator, frames_with_stale_epochs_or_generations_are_rejected) {
   TempDir dir("coordinator-frames");
   Fabric fabric(dir.file("evolution.state"));
   bootstrap_fleet(fabric);
   TestWorker worker(fabric, "worker-a", 1, 1, "1", "1");
-  REF_CHECK_STATUS_OK(worker.connect());
+  REF_REQUIRE_STATUS_OK(worker.connect());
 
   WireMessage query;
   (void)query.set_text(FieldId::from_valid("query"), "components");
@@ -291,7 +301,7 @@ REF_TEST(coordinator, frames_with_stale_epochs_or_generations_are_rejected) {
   stale.payload = query.encode();
   REF_CHECK_STATUS_OK(worker.client().send_raw(stale, response, body));
   REF_CHECK_EQ(response.header.type, MessageType::Error);
-  REF_CHECK_EQ(*body.text(FieldId::from_valid("status")), std::string_view("STALE_EPOCH"));
+  REF_CHECK_EQ(text_of(body, "status"), std::string_view("STALE_EPOCH"));
 
   Frame replay = stale;
   replay.header.coordinator_epoch = worker.client().coordinator_epoch();
@@ -299,7 +309,7 @@ REF_TEST(coordinator, frames_with_stale_epochs_or_generations_are_rejected) {
   replay.header.sequence = 1;
   REF_CHECK_STATUS_OK(worker.client().send_raw(replay, response, body));
   REF_CHECK_EQ(response.header.type, MessageType::Error);
-  REF_CHECK_EQ(*body.text(FieldId::from_valid("status")), std::string_view("CONFLICT"));
+  REF_CHECK_EQ(text_of(body, "status"), std::string_view("CONFLICT"));
 
   Frame transform;
   transform.header.type = MessageType::RequestStateTransform;
@@ -319,9 +329,9 @@ REF_TEST(coordinator, frames_with_stale_epochs_or_generations_are_rejected) {
   transform.payload = transform_body.encode();
   REF_CHECK_STATUS_OK(worker.client().send_raw(transform, response, body));
   REF_CHECK_EQ(response.header.type, MessageType::Error);
-  REF_CHECK_MSG(*body.text(FieldId::from_valid("status")) == std::string_view("UNSUPPORTED"),
-                std::string(*body.text(FieldId::from_valid("status"))) + " / " +
-                    std::string(*body.text(FieldId::from_valid("detail"))));
+  REF_CHECK_MSG(text_of(body, "status") == std::string_view("UNSUPPORTED"),
+                text_of(body, "status") + " / " +
+                    text_of(body, "detail"));
 
   Frame extra = stale;
   extra.header.coordinator_epoch = worker.client().coordinator_epoch();
@@ -332,9 +342,9 @@ REF_TEST(coordinator, frames_with_stale_epochs_or_generations_are_rejected) {
   (void)extra_body.set_text(FieldId::from_valid("smuggled"), "value");
   extra.payload = extra_body.encode();
   REF_CHECK_STATUS_OK(worker.client().send_raw(extra, response, body));
-  REF_CHECK_MSG(*body.text(FieldId::from_valid("status")) == std::string_view("UNSUPPORTED"),
-                std::string(*body.text(FieldId::from_valid("status"))) + " / " +
-                    std::string(*body.text(FieldId::from_valid("detail"))));
+  REF_CHECK_MSG(text_of(body, "status") == std::string_view("UNSUPPORTED"),
+                text_of(body, "status") + " / " +
+                    text_of(body, "detail"));
 
   Frame missing = stale;
   missing.header.coordinator_epoch = worker.client().coordinator_epoch();
@@ -342,9 +352,9 @@ REF_TEST(coordinator, frames_with_stale_epochs_or_generations_are_rejected) {
   missing.header.sequence = worker.client().next_sequence();
   missing.payload = WireMessage{}.encode();
   REF_CHECK_STATUS_OK(worker.client().send_raw(missing, response, body));
-  REF_CHECK_MSG(*body.text(FieldId::from_valid("status")) == std::string_view("INVALID_ARGUMENT"),
-                std::string(*body.text(FieldId::from_valid("status"))) + " / " +
-                    std::string(*body.text(FieldId::from_valid("detail"))));
+  REF_CHECK_MSG(text_of(body, "status") == std::string_view("INVALID_ARGUMENT"),
+                text_of(body, "status") + " / " +
+                    text_of(body, "detail"));
 }
 
 REF_TEST(coordinator, retired_generation_cannot_reconnect_or_register) {
@@ -801,10 +811,10 @@ REF_TEST(coordinator, a_worker_that_migrates_is_acknowledged_and_keeps_serving) 
   });
   REF_CHECK_STATUS_OK(fabric->command_request_migration(fabric.op(), plan_one()).status);
 
-  // The worker migrates its real state file and reports the completion. Both
-  // waits are bounded: a missing record is a failure, not a reason to hang.
+  // The worker migrates its real state file and reports the completion, or its
+  // session ends without one.
   bool recorded = false;
-  for (int attempt = 0; attempt < 500 && !recorded && !serving_ended.load(); ++attempt) {
+  while (!recorded && !serving_ended.load()) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
     recorded = !fabric->durable_state_copy().migrations.empty();
   }

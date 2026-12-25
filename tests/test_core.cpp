@@ -10,12 +10,6 @@ using reftest::make_protocol_registry;
 using reftest::make_schema_registry;
 using reftest::TempDir;
 
-namespace {
-
-bool has_capacity_overflow() { return false; }
-
-}  // namespace
-
 REF_TEST(core, ident_validation_and_strong_typing) {
   const auto ok = RuntimeComponentId::parse("orders");
   REF_CHECK(ok.has_value());

@@ -4,6 +4,7 @@
 // durable expectations against live reality and reports structured findings; it
 // never rewrites history on its own.
 #include <algorithm>
+#include <iterator>
 
 #include "coordinator_internal.hpp"
 #include "ref/coordinator.hpp"
@@ -77,14 +78,13 @@ ReconcileReport EvolutionCoordinator::reconcile_locked() const {
     }
   }
 
-  for (const auto& action : pending_actions_) {
+  for (const auto& action : durable_.pending_actions) {
     if (action.state != ActionState::Dispatched && action.state != ActionState::OutcomeUnknown) continue;
     const bool worker_gone = worker_sessions_.find(action.worker) == worker_sessions_.end();
     if (!worker_gone && action.state == ActionState::Dispatched) continue;
     if (ReconcileFinding* finding =
             open(FindingKind::MigrationMayHaveCommitted, RuntimeComponentId{}, action.worker, action.boot, true,
-                 "migration was dispatched and no completion was observed; the outcome is unknown and must be "
-                 "inspected rather than repeated")) {
+                 "migration dispatched, no completion observed; inspect the outcome, do not repeat it")) {
       finding->expected_schema = action.source;
       finding->observed_schema = action.source;
     }
@@ -101,6 +101,7 @@ ReconcileReport EvolutionCoordinator::reconcile_locked() const {
       }
       continue;
     }
+    if (worker.is_operator) continue;  // the inspecting session itself is not a runtime
     const EvolutionPlan* plan = active_plan_locked(worker.component);
     const RuntimeComponentVersion* version = durable_.components.find(worker.component, worker.generation);
     if (plan == nullptr) {
@@ -392,7 +393,7 @@ std::string EvolutionCoordinator::query_json_locked(std::string_view query,
     writer.end_array();
     writer.key("pending_actions");
     writer.begin_array();
-    for (const auto& action : pending_actions_) {
+    for (const auto& action : durable_.pending_actions) {
       writer.begin_object();
       writer.field("action_id", action.action_id);
       writer.field("plan", action.plan.view());
@@ -575,6 +576,12 @@ CommandResult EvolutionCoordinator::command_query(const PeerIdentity& peer, std:
   if (component.empty()) {
     const auto components = durable_.components.components();
     if (!components.empty()) component = components.front();
+  }
+  static constexpr std::string_view kKinds[] = {
+      "authority",  "components", "plans",      "plan",      "compatibility", "protocols", "schemas", "gates",
+      "migrations", "workers",    "epochs",     "retirement", "snapshots",    "reconcile", "explain"};
+  if (std::find(std::begin(kKinds), std::end(kKinds), query) == std::end(kKinds)) {
+    return internal::failure_result(Status::failure(ErrorCode::InvalidArgument, "unknown query kind"));
   }
   const std::string json = query_json_locked(query, component);
   if (json.size() > limits::kQueryBytes) {

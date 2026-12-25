@@ -67,6 +67,29 @@ struct RollbackRecord {
   DetailText detail{};
 };
 
+// An external side effect that was registered before dispatch. Submission is
+// not completion: an action stays pending until a completion is observed.
+enum class ActionState : std::uint8_t { Registered = 0, Dispatched, Acknowledged, OutcomeUnknown, Abandoned };
+
+struct PendingAction {
+  std::uint64_t action_id{0};
+  EvolutionPlanId plan{};
+  WorkerId worker{};
+  WorkerBootId boot{};
+  MigrationId migration{};
+  MigrationGeneration migration_generation{};
+  SchemaGeneration source{};
+  SchemaGeneration target{};
+  ActionState state{ActionState::Registered};
+  StageGeneration stage{};
+  NoteText detail{};
+
+  // Neither completed nor given up: the effect may still happen or have happened.
+  [[nodiscard]] bool is_outstanding() const noexcept {
+    return state != ActionState::Acknowledged && state != ActionState::Abandoned;
+  }
+};
+
 // The complete durable evolution structure.
 struct DurableState {
   std::uint32_t format_version{kEvolutionStateFormatVersion};
@@ -95,6 +118,9 @@ struct DurableState {
   std::map<std::pair<WorkerId, std::uint64_t>, FencedBoot> fenced_boots{};
   std::map<WorkerId, WorkerRecord> workers{};
   std::vector<PlanStageRecord> stage_history{};
+  // The action ledger. Outstanding actions are part of the image, so a migration
+  // that was in flight when the coordinator stopped can still be resolved.
+  std::vector<PendingAction> pending_actions{};
 
   [[nodiscard]] bool is_retired(const RuntimeComponentId& component, RuntimeGeneration generation) const;
   [[nodiscard]] bool is_boot_fenced(const WorkerId& worker, WorkerBootId boot) const;

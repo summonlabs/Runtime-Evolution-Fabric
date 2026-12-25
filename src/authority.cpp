@@ -152,6 +152,10 @@ RollbackAssessment evaluate_rollback(const RollbackRequest& request, const Compa
                   "an irreversible state migration has been committed; rollback is not possible");
   }
 
+  // A rollback that is only possible under a condition still has to pass every
+  // check that follows; the condition is reported at the end.
+  std::optional<RollbackOutcome> condition;
+  std::string condition_note;
   if (request.current_schema != request.target_schema) {
     if (!request.schema.empty()) {
       const SchemaCompatResult backward = schemas.read_compatibility(
@@ -165,14 +169,12 @@ RollbackAssessment evaluate_rollback(const RollbackRequest& request, const Compa
     }
     if (!request.reverse_migration_available) {
       if (request.state_restore_available) {
-        assessment.outcome = RollbackOutcome::RequiresStateRestore;
-        assessment.status = Status::ok();
-        assessment.explanation.push_back(
-            "no reverse migration exists; rollback requires restoring a preserved state checkpoint");
-        return assessment;
+        condition = RollbackOutcome::RequiresStateRestore;
+        condition_note = "no reverse migration exists; rollback requires restoring a preserved state checkpoint";
+      } else {
+        return reject(RollbackOutcome::BlockedSchema, ErrorCode::Incompatible,
+                      "schema generation moved forward with no reverse migration and no checkpoint");
       }
-      return reject(RollbackOutcome::BlockedSchema, ErrorCode::Incompatible,
-                    "schema generation moved forward with no reverse migration and no checkpoint");
     }
   }
 
@@ -187,12 +189,10 @@ RollbackAssessment evaluate_rollback(const RollbackRequest& request, const Compa
       return reject(RollbackOutcome::BlockedProtocol, ErrorCode::Incompatible,
                     "compatibility edge does not permit coexistence during rollback");
     }
-    if (edge->requires_protocol_downgrade) {
-      assessment.outcome = RollbackOutcome::RequiresProtocolDowngrade;
-      assessment.status = Status::ok();
-      assessment.explanation.push_back("rollback requires renegotiating protocol generation " +
-                                       std::to_string(edge->downgrade_to.raw()));
-      return assessment;
+    if (edge->requires_protocol_downgrade && !condition.has_value()) {
+      condition = RollbackOutcome::RequiresProtocolDowngrade;
+      condition_note =
+          "rollback requires renegotiating protocol generation " + std::to_string(edge->downgrade_to.raw());
     }
   }
 
@@ -205,8 +205,13 @@ RollbackAssessment evaluate_rollback(const RollbackRequest& request, const Compa
                   "compatibility evidence is stale; revalidate before rolling back");
   }
 
-  assessment.outcome = RollbackOutcome::Allowed;
   assessment.status = Status::ok();
+  if (condition.has_value()) {
+    assessment.outcome = *condition;
+    assessment.explanation.push_back(std::move(condition_note));
+    return assessment;
+  }
+  assessment.outcome = RollbackOutcome::Allowed;
   assessment.explanation.push_back("rollback permitted from generation " +
                                    std::to_string(request.current_generation.raw()) + " to " +
                                    std::to_string(request.target_generation.raw()));

@@ -13,6 +13,7 @@ add_executable(ref_tests
   test_migration.cpp
   test_store_adversarial.cpp
   test_coordinator.cpp
+  test_contract.cpp
   test_multiprocess.cpp
   test_property_race.cpp
   ${REF_TEST_SUPPORT})

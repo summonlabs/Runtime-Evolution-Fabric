@@ -1,5 +1,6 @@
 #include "ref/support.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -7,6 +8,21 @@
 #include <filesystem>
 #include <fstream>
 #include <thread>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace ref {
 namespace {
@@ -99,7 +115,7 @@ std::optional<EvidenceClass> parse_evidence_class(std::string_view text) noexcep
 }
 
 bool checked_add(std::uint64_t a, std::uint64_t b, std::uint64_t& out) noexcept {
-  if (a > kGenerationCeiling - b) return false;
+  if (b > kGenerationCeiling || a > kGenerationCeiling - b) return false;
   out = a + b;
   return true;
 }
@@ -408,9 +424,8 @@ std::uint64_t parse_u64(std::string_view text, bool& ok) noexcept {
   for (const char c : text) {
     if (c < '0' || c > '9') return 0;
     const std::uint64_t digit = static_cast<std::uint64_t>(c - '0');
-    if (value > (kGenerationCeiling / 10)) return 0;
+    if (value > (kGenerationCeiling - digit) / 10) return 0;
     value = value * 10 + digit;
-    if (value > kGenerationCeiling) return 0;
   }
   ok = true;
   return value;
@@ -420,8 +435,11 @@ std::uint64_t parse_u64(std::string_view text, bool& ok) noexcept {
 // Filesystem helpers
 // ---------------------------------------------------------------------------
 bool file_exists(const std::string& path) noexcept {
+  // Only a file that is known to be absent counts as absent. One that cannot be
+  // examined may hold state, and state must not be replaced by a fresh start.
   std::error_code error;
-  return std::filesystem::is_regular_file(std::filesystem::path(path), error);
+  return std::filesystem::status(std::filesystem::path(path), error).type() !=
+         std::filesystem::file_type::not_found;
 }
 
 std::uint64_t file_size_or_zero(const std::string& path) noexcept {
@@ -441,7 +459,10 @@ std::string temp_sibling_path(const std::string& path, std::string_view suffix) 
 Status read_file_bounded(const std::string& path, std::size_t max_bytes, std::string& out) {
   std::error_code error;
   const auto size = std::filesystem::file_size(std::filesystem::path(path), error);
-  if (error) return Status::failure(ErrorCode::NotFound, "state file is not readable: " + path);
+  if (error) {
+    return Status::failure(file_exists(path) ? ErrorCode::IoFailure : ErrorCode::NotFound,
+                           "state file is not readable: " + path);
+  }
   if (size > max_bytes) {
     return Status::failure(ErrorCode::LimitExceeded, "state file exceeds the configured size bound");
   }
@@ -458,35 +479,95 @@ Status read_file_bounded(const std::string& path, std::size_t max_bytes, std::st
   return Status::ok();
 }
 
+namespace {
+
+#if defined(_WIN32)
+constexpr int kHeldFileAttempts = 20;
+
+// A reader or a virus scanner can hold a file for a moment.
+bool is_held_by_another(DWORD error) {
+  return error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION;
+}
+#endif
+
+// Writes the bytes and forces them to the device before the file is closed, so
+// the replacement that follows can never put an empty or a torn file in place.
+bool write_file_durably(const std::filesystem::path& path, std::string_view bytes) {
+#if defined(_WIN32)
+  HANDLE file = INVALID_HANDLE_VALUE;
+  for (int attempt = 0; attempt < kHeldFileAttempts; ++attempt) {
+    file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                       nullptr);
+    if (file != INVALID_HANDLE_VALUE || !is_held_by_another(GetLastError())) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10 * (attempt + 1)));
+  }
+  if (file == INVALID_HANDLE_VALUE) return false;
+  bool written = true;
+  std::size_t offset = 0;
+  while (written && offset < bytes.size()) {
+    const auto chunk = static_cast<DWORD>(std::min<std::size_t>(bytes.size() - offset, 1u << 24));
+    DWORD count = 0;
+    written = WriteFile(file, bytes.data() + offset, chunk, &count, nullptr) != 0 && count > 0;
+    offset += count;
+  }
+  written = written && FlushFileBuffers(file) != 0;
+  return CloseHandle(file) != 0 && written;
+#else
+  const int file = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  if (file < 0) return false;
+  bool written = true;
+  std::size_t offset = 0;
+  while (written && offset < bytes.size()) {
+    const ssize_t count = ::write(file, bytes.data() + offset, bytes.size() - offset);
+    if (count > 0) {
+      offset += static_cast<std::size_t>(count);
+    } else if (count == 0 || errno != EINTR) {
+      written = false;
+    }
+  }
+  written = written && ::fsync(file) == 0;
+  return ::close(file) == 0 && written;
+#endif
+}
+
+// Atomic replacement. On Windows a file that is held for a moment is tried again
+// a bounded number of times before the replacement is reported as a failure. On
+// POSIX the new directory entry is made durable.
+bool replace_file(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& error) {
+  std::filesystem::rename(from, to, error);
+#if defined(_WIN32)
+  for (int attempt = 0; attempt < kHeldFileAttempts && error; ++attempt) {
+    if (!is_held_by_another(static_cast<DWORD>(error.value()))) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10 * (attempt + 1)));
+    std::filesystem::rename(from, to, error);
+  }
+  return !error;
+#else
+  if (error) return false;
+  const std::filesystem::path parent = to.has_parent_path() ? to.parent_path() : std::filesystem::path(".");
+  const int directory = ::open(parent.c_str(), O_RDONLY | O_CLOEXEC);
+  const bool durable = directory >= 0 && ::fsync(directory) == 0;
+  if (!durable) error = std::error_code(errno, std::generic_category());
+  if (directory >= 0) (void)::close(directory);
+  return durable;
+#endif
+}
+
+}  // namespace
+
 Status write_file_atomic(const std::string& path, std::string_view bytes) {
   if (bytes.size() > limits::kStateFileBytes) {
     return Status::failure(ErrorCode::LimitExceeded, "refusing to write an oversized state file");
   }
   const std::string temp = temp_sibling_path(path, "tmp");
-  {
-    std::ofstream stream(temp, std::ios::binary | std::ios::trunc);
-    if (!stream.is_open()) {
-      std::string detail = "temporary state file could not be created: ";
-      detail += temp;
-      return Status::failure(ErrorCode::IoFailure, detail);
-    }
-    if (!bytes.empty()) stream.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    stream.flush();
-    if (!stream.good()) {
-      stream.close();
-      (void)remove_file_if_exists(temp);
-      return Status::failure(ErrorCode::IoFailure, "temporary state file could not be written");
-    }
+  if (!write_file_durably(std::filesystem::path(temp), bytes)) {
+    (void)remove_file_if_exists(temp);
+    std::string detail = "temporary state file could not be written: ";
+    detail += temp;
+    return Status::failure(ErrorCode::IoFailure, detail);
   }
-  // Atomic replacement. On Windows a freshly written file can be transiently
-  // locked by the filesystem or a scanner, so the replacement is retried a
-  // bounded number of times before it is reported as a failure.
   std::error_code error;
-  for (int attempt = 0; attempt < 8; ++attempt) {
-    std::filesystem::rename(std::filesystem::path(temp), std::filesystem::path(path), error);
-    if (!error) return Status::ok();
-    std::this_thread::sleep_for(std::chrono::milliseconds(10 * (attempt + 1)));
-  }
+  if (replace_file(std::filesystem::path(temp), std::filesystem::path(path), error)) return Status::ok();
   (void)remove_file_if_exists(temp);
   std::string detail = "atomic replacement of the state file failed after retries: ";
   detail += error.message();
@@ -505,8 +586,9 @@ Status remove_file_if_exists(const std::string& path) noexcept {
 
 Status rename_file(const std::string& from, const std::string& to) {
   std::error_code error;
-  std::filesystem::rename(std::filesystem::path(from), std::filesystem::path(to), error);
-  if (error) return Status::failure(ErrorCode::IoFailure, "state file rename failed");
+  if (!replace_file(std::filesystem::path(from), std::filesystem::path(to), error)) {
+    return Status::failure(ErrorCode::IoFailure, "state file rename failed");
+  }
   return Status::ok();
 }
 

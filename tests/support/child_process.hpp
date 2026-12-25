@@ -62,7 +62,6 @@ class ChildProcess {
   void* stdin_write_{nullptr};
   void* stderr_read_{nullptr};
 #else
-  int pid_{-1};
   int stdout_fd_{-1};
   int stdin_fd_{-1};
   int stderr_fd_{-1};

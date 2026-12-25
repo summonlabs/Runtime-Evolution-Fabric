@@ -76,6 +76,19 @@ struct Registrar {
     }                                                                                          \
   } while (0)
 
+// Ends the test when the step fails that everything after it is built on.
+#define REF_REQUIRE_STATUS_OK(expression)                                                      \
+  do {                                                                                         \
+    ++::reftest::g_checks;                                                                     \
+    const ::ref::Status ref_status_value = (expression);                                        \
+    if (ref_status_value.is_failure()) {                                                        \
+      ::reftest::report_failure(__FILE__, __LINE__,                                             \
+                                std::string(#expression " failed: ") +                          \
+                                    ref_status_value.to_string());                              \
+      return;                                                                                   \
+    }                                                                                          \
+  } while (0)
+
 #define REF_CHECK_STATUS_CODE(expression, expected_code)                                       \
   do {                                                                                         \
     ++::reftest::g_checks;                                                                     \

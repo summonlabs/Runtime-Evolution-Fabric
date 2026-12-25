@@ -150,13 +150,16 @@ OperationClass EvolutionCoordinator::derive_operation_class_locked(const Runtime
   if (is_terminal_lifecycle(version->lifecycle)) return OperationClass::None;
   const EvolutionPlan* plan = active_plan_locked(component);
   if (plan == nullptr) {
-    // No evolution in progress: only the authoritative generation may mutate.
-    if (is_authoritative_lifecycle(version->lifecycle)) {
-      return permits_mutation_lifecycle(version->lifecycle) ? OperationClass::FullMutation
-                                                            : OperationClass::ReadOnly;
-    }
-    return OperationClass::ReadOnly;
+    // No evolution in progress: only the authoritative generation may mutate,
+    // and there is one of those however many are recorded as CURRENT.
+    return durable_.components.authoritative_generation(component) == generation ? OperationClass::FullMutation
+                                                                                  : OperationClass::ReadOnly;
   }
+  // A generation that was drained, rolled back or failed has no mutation
+  // authority left, whatever the stage of the plan grants its role.
+  const OperationClass mutation_ceiling = permits_mutation_lifecycle(version->lifecycle)
+                                              ? OperationClass::FullMutation
+                                              : OperationClass::ReadOnly;
   // A peer that negotiated below the protocol generation the plan currently
   // requires can never be granted full mutation authority.
   const bool protocol_below_plan = protocol.is_set() && protocol < plan->protocol_generation;
@@ -189,13 +192,29 @@ OperationClass EvolutionCoordinator::derive_operation_class_locked(const Runtime
     if (protocol_below_plan && operation == OperationClass::FullMutation) {
       operation = OperationClass::RestrictedMutation;
     }
-    return operation;
+    return std::min(operation, mutation_ceiling);
   }
   if (generation == plan->current_generation) {
-    if (plan->stage >= RolloutStage::OldWriterDrain) return OperationClass::ReadOnly;
-    return OperationClass::FullMutation;
+    if (plan->stage >= RolloutStage::OldWriterDrain || plan->new_writer_enabled) return OperationClass::ReadOnly;
+    return mutation_ceiling;
   }
   return OperationClass::ReadOnly;
+}
+
+ProtocolGeneration EvolutionCoordinator::protocol_ceiling_locked(const RuntimeComponentId& component,
+                                                                 RuntimeGeneration generation) const {
+  // A plan pins the protocol of its component.
+  const EvolutionPlan* plan = active_plan_locked(component);
+  if (plan != nullptr) return plan->protocol_generation;
+  // Without one, a generation speaks what the other generations that are alive
+  // beside it have negotiated.
+  ProtocolGeneration ceiling{};
+  for (const auto& [id, worker] : live_workers_) {
+    (void)id;
+    if (worker.component != component || worker.generation == generation || !worker.active) continue;
+    if (!ceiling.is_set() || worker.negotiated_protocol < ceiling) ceiling = worker.negotiated_protocol;
+  }
+  return ceiling;
 }
 
 // ---------------------------------------------------------------------------
@@ -218,37 +237,43 @@ Status EvolutionCoordinator::persist(const std::string& encoded) {
 }
 
 Status EvolutionCoordinator::load_durable_locked() {
-  // Baseline generations for a coordinator that has never persisted anything.
-  durable_.coordinator_epoch = CoordinatorEpoch::first();
-  durable_.evolution_epoch = EvolutionEpoch::first();
-  durable_.evidence_generation = EvidenceGeneration::first();
-  durable_.stage_generation = StageGeneration::first();
-  durable_.snapshot_generation = SnapshotGeneration::first();
-  durable_.policy_generation = PolicyGeneration::first();
-  // The compatibility matrix and the feature-gate table start empty, so their
-  // generations stay unset until the first record is published.
-  durable_.matrix_generation = CompatibilityGeneration::unset();
-  durable_.gate_generation = FeatureGateGeneration::unset();
-  durable_.replay_watermark = SnapshotGeneration::unset();
-  if (config_.state_path.empty()) return Status::ok();
+  // Baseline generations for a coordinator that has never persisted anything. An
+  // in-memory coordinator that is started again is a new incarnation as well.
+  if (!durable_.coordinator_epoch.is_set()) {
+    durable_.evolution_epoch = EvolutionEpoch::first();
+    durable_.evidence_generation = EvidenceGeneration::first();
+    durable_.stage_generation = StageGeneration::first();
+    durable_.snapshot_generation = SnapshotGeneration::first();
+    durable_.policy_generation = PolicyGeneration::first();
+  }
   DurableStore store(config_.state_path);
-  if (!store.exists()) return Status::ok();
-  DurableState loaded;
-  const Status status = store.load(loaded);
-  if (status.is_failure()) return status;
-  durable_ = std::move(loaded);
+  const bool recorded = !config_.state_path.empty() && store.exists();
+  if (recorded) {
+    DurableState loaded;
+    const Status status = store.load(loaded);
+    if (status.is_failure()) return status;
+    durable_ = std::move(loaded);
+    ++stats_.persistence_loads;
+  }
   // Recovery: advance the coordinator epoch, drop every dynamic liveness fact
   // and require workers to re-register and renegotiate.
   durable_.coordinator_epoch = durable_.coordinator_epoch.is_set() ? durable_.coordinator_epoch.next()
                                                                    : CoordinatorEpoch::first();
+  published_epoch_ = durable_.coordinator_epoch.raw();
   live_workers_.clear();
   worker_sessions_.clear();
   for (auto& [id, record] : durable_.workers) {
     (void)id;
-    record.drained = false;
+    // A drain that was completed stays completed: nothing would report it again.
+    if (record.drained) continue;
     record.detail = DetailText::from_valid("awaiting re-registration after coordinator restart");
   }
-  ++stats_.persistence_loads;
+  for (auto& action : durable_.pending_actions) {
+    action_counter_ = std::max(action_counter_, action.action_id);
+    if (!action.is_outstanding()) continue;
+    action.state = ActionState::OutcomeUnknown;
+    action.detail = NoteText::from_valid("coordinator restarted before a completion was observed");
+  }
   return Status::ok();
 }
 
@@ -394,6 +419,7 @@ CommandResult EvolutionCoordinator::command_hello(const ProtocolHandshake& hands
   std::string encoded;
   Status persist_status = Status::ok();
   bool do_persist = false;
+  std::optional<LiveWorker> previous;
 
   CommandScope scope(*this);
   {
@@ -434,6 +460,16 @@ CommandResult EvolutionCoordinator::command_hello(const ProtocolHandshake& hands
         result.explanation.push_back("fenced boot identity rejected");
         return result;
       }
+      if (handshake.boot == worker_it->second.last_boot &&
+          (handshake.component != worker_it->second.component ||
+           handshake.runtime_generation != worker_it->second.generation)) {
+        // One boot is one process, and one process runs one generation.
+        ++stats_.handshakes_rejected;
+        result.status = Status::failure(ErrorCode::StaleBoot,
+                                        "boot identity already belongs to another runtime generation");
+        result.explanation.push_back("boot identity reused by another runtime generation");
+        return result;
+      }
     } else if (durable_.workers.size() >= limits::kWorkers) {
       // The worker table is bounded and its records are never dropped. One
       // record too many makes the whole durable image invalid, after which
@@ -456,12 +492,19 @@ CommandResult EvolutionCoordinator::command_hello(const ProtocolHandshake& hands
       result.status = Status::failure(ErrorCode::NotFound, "peer requested an unknown protocol id");
       return result;
     }
+    const RuntimeComponentVersion* version =
+        durable_.components.find(handshake.component, handshake.runtime_generation);
+    const bool registered = version != nullptr;
     NegotiationRequest request;
     request.protocol = handshake.protocol;
     request.local_supported = local_supported;
     request.peer_supported = handshake.supported_protocols;
     request.required_minimum = handshake.required_minimum.is_set() ? handshake.required_minimum
                                                                   : ProtocolGeneration::from_raw(1);
+    if (registered) request.required_minimum = std::max(request.required_minimum, version->protocols.minimum_safety);
+    if (!peer.is_operator) {
+      request.preferred = protocol_ceiling_locked(handshake.component, handshake.runtime_generation);
+    }
     ProtocolNegotiator negotiator(&durable_.protocols);
     const NegotiationResult negotiation = negotiator.negotiate(request);
     if (!negotiation.is_ok()) {
@@ -472,10 +515,20 @@ CommandResult EvolutionCoordinator::command_hello(const ProtocolHandshake& hands
       return result;
     }
 
-    const RuntimeComponentVersion* version =
-        durable_.components.find(handshake.component, handshake.runtime_generation);
-    const bool registered = version != nullptr;
     if (registered) {
+      // The generation is bound to one artifact. A process built from another one
+      // has passed none of the gates this generation has passed.
+      const RuntimeVersionId& bound = version->version;
+      const RuntimeVersionId& claimed = handshake.version;
+      if (claimed.number != bound.number || claimed.artifact.build != bound.artifact.build ||
+          (claimed.artifact.content_hash.is_set() && bound.artifact.content_hash.is_set() &&
+           claimed.artifact.content_hash != bound.artifact.content_hash)) {
+        ++stats_.handshakes_rejected;
+        result.status = Status::failure(ErrorCode::Conflict,
+                                        "runtime generation is bound to a different artifact identity");
+        result.explanation.push_back("peer runs another artifact than the registered generation");
+        return result;
+      }
       // The negotiated schema must be one the registered version actually supports.
       if (!version->schemas.readable.contains(handshake.committed_schema) &&
           handshake.committed_schema.is_set()) {
@@ -519,8 +572,19 @@ CommandResult EvolutionCoordinator::command_hello(const ProtocolHandshake& hands
     worker.operation = peer.operation;
     worker.session = peer.session;
     worker.active = true;
+    worker.is_operator = peer.is_operator;
     worker.frames = 0;
     worker.evidence = durable_.evidence_generation;
+    const auto replaced = live_workers_.find(worker.worker);
+    if (replaced != live_workers_.end()) {
+      previous = replaced->second;
+      if (previous->boot == worker.boot) {
+        // The same incarnation renegotiates: a drain it was asked for, or has
+        // completed, still holds.
+        worker.draining = previous->draining;
+        worker.active = previous->active;
+      }
+    }
     live_workers_[worker.worker] = worker;
     worker_sessions_[worker.worker] = peer.session;
 
@@ -530,7 +594,7 @@ CommandResult EvolutionCoordinator::command_hello(const ProtocolHandshake& hands
     record.generation = handshake.runtime_generation;
     record.last_boot = handshake.boot;
     record.fenced = false;
-    record.drained = false;
+    record.drained = !worker.active;
     record.evidence = durable_.evidence_generation;
     record.detail = DetailText::from_valid("handshake accepted; authority requires revalidation");
     do_persist = true;
@@ -598,12 +662,18 @@ CommandResult EvolutionCoordinator::command_hello(const ProtocolHandshake& hands
   }
   if (result.status.is_failure()) {
     // The handshake is refused, so the worker it announced is not live. The
-    // entry is removed only while it still belongs to this session.
+    // entry is removed only while it still belongs to this session, and the
+    // incarnation it would have replaced is live again if its session is open.
     internal::StateLockGuard guard(state_mutex_, state_lock_owner_);
     const auto mapping = worker_sessions_.find(handshake.worker);
     if (mapping != worker_sessions_.end() && mapping->second == peer.session) {
       worker_sessions_.erase(mapping);
       live_workers_.erase(handshake.worker);
+      std::lock_guard<std::mutex> connections(connections_mutex_);
+      if (previous.has_value() && sessions_.find(previous->session) != sessions_.end()) {
+        live_workers_[handshake.worker] = *previous;
+        worker_sessions_[handshake.worker] = previous->session;
+      }
     }
     return result;
   }

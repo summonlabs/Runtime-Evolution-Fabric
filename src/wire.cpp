@@ -39,6 +39,12 @@ void close_socket(NativeSocket socket) {
 }
 #endif
 
+#if defined(MSG_NOSIGNAL)
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#elif !defined(_WIN32)
+constexpr int kSendFlags = 0;
+#endif
+
 NativeSocket to_native(std::uintptr_t handle) { return static_cast<NativeSocket>(handle); }
 
 constexpr std::array<const char*, kMaxMessageType + 1> kMessageNames{
@@ -511,6 +517,18 @@ void TcpConnection::close() noexcept {
   }
 }
 
+void TcpConnection::interrupt() noexcept {
+  if (!valid()) return;
+#if defined(_WIN32)
+  // The shutdown fails every later call; one that is blocked already has to be
+  // cancelled as well.
+  (void)::shutdown(to_native(handle_), SD_BOTH);
+  (void)CancelIoEx(reinterpret_cast<HANDLE>(handle_), nullptr);
+#else
+  (void)::shutdown(to_native(handle_), SHUT_RDWR);
+#endif
+}
+
 void TcpConnection::set_no_delay() noexcept {
   if (!valid()) return;
   const int one = 1;
@@ -532,7 +550,9 @@ Status TcpConnection::send_all(std::string_view bytes) {
     const int result = ::send(to_native(handle_), bytes.data() + sent, chunk, 0);
     if (result == SOCKET_ERROR) return Status::failure(ErrorCode::IoFailure, "socket send failed");
 #else
-    const ssize_t result = ::send(to_native(handle_), bytes.data() + sent, static_cast<std::size_t>(chunk), 0);
+    // A peer that has gone away is an error to report, not a SIGPIPE.
+    const ssize_t result =
+        ::send(to_native(handle_), bytes.data() + sent, static_cast<std::size_t>(chunk), kSendFlags);
     if (result < 0) {
       if (errno == EINTR) continue;
       return Status::failure(ErrorCode::IoFailure, "socket send failed");
@@ -568,7 +588,7 @@ Status TcpConnection::recv_exact(char* buffer, std::size_t count) {
 
 TcpListener::~TcpListener() { close(); }
 
-bool TcpListener::valid() const noexcept { return to_native(handle_) != kInvalidSocket; }
+bool TcpListener::valid() const noexcept { return to_native(handle_.load()) != kInvalidSocket; }
 
 Status TcpListener::open(const std::string& bind_host, std::uint16_t port) {
   std::string socket_error;
@@ -580,7 +600,8 @@ Status TcpListener::open(const std::string& bind_host, std::uint16_t port) {
   if (socket == kInvalidSocket) return Status::failure(ErrorCode::IoFailure, "listening socket could not be created");
   const int one = 1;
 #if defined(_WIN32)
-  (void)setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+  // SO_REUSEADDR would let a second coordinator bind a port that is in use.
+  (void)setsockopt(socket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&one), sizeof(one));
 #else
   (void)setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 #endif
@@ -622,7 +643,7 @@ Status TcpListener::open(const std::string& bind_host, std::uint16_t port) {
 
 Status TcpListener::accept(TcpConnection& out) {
   if (!valid()) return Status::failure(ErrorCode::Internal, "accept on an invalid listener");
-  const NativeSocket socket = ::accept(to_native(handle_), nullptr, nullptr);
+  const NativeSocket socket = ::accept(to_native(handle_.load()), nullptr, nullptr);
   if (socket == kInvalidSocket) {
     return Status::failure(ErrorCode::IoFailure, "accept failed");
   }
@@ -632,10 +653,12 @@ Status TcpListener::accept(TcpConnection& out) {
 }
 
 void TcpListener::close() noexcept {
-  if (to_native(handle_) != kInvalidSocket) {
-    close_socket(to_native(handle_));
-    handle_ = static_cast<std::uintptr_t>(~0ull);
-  }
+  const NativeSocket socket = to_native(handle_.exchange(static_cast<std::uintptr_t>(~0ull)));
+  if (socket == kInvalidSocket) return;
+#if !defined(_WIN32)
+  (void)::shutdown(socket, SHUT_RDWR);  // closing alone does not end a blocked accept()
+#endif
+  close_socket(socket);
 }
 
 Status send_frame(TcpConnection& connection, const Frame& frame) {

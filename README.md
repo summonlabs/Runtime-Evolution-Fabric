@@ -255,8 +255,8 @@ completions; its history is preserved as historical record.
 
 Durable state holds runtime and component identities, versions and generations, the compatibility
 matrix, protocol and schema descriptors, plans and committed stage history, migration records,
-rollback records, rollback barriers, feature gates, retirement records, fenced boots, worker records
-and replay watermarks. It is a versioned, magic-prefixed, length-checked, CRC- and digest-protected,
+rollback records, rollback barriers, feature gates, retirement records, fenced boots, worker records,
+outstanding migration attempts and replay watermarks. It is a versioned, magic-prefixed, length-checked, CRC- and digest-protected,
 canonically encoded image written atomically (write to a temporary sibling, then atomic replacement).
 A failed load never partially applies: decoding builds a temporary structure and only hands it over
 after every cross-section consistency check passes.
@@ -320,9 +320,10 @@ First-party code builds with `/W4 /WX /permissive- /utf-8` on MSVC and with
     ./build/tests/ref_tests --filter race   # one suite
     ./build/tests/ref_tests --list
 
-The suite has 73 tests and roughly 1,500 checks: identity, codec, compatibility, protocol and schema
+The suite has 122 tests and roughly 2,000 checks: identity, codec, compatibility, protocol and schema
 units; real-filesystem migration and irreversible-barrier proofs; persistence and protocol
-adversarial suites; coordinator behaviour over real sockets; seeded randomized property tests;
+adversarial suites; coordinator behaviour over real sockets; contract rules that span several
+commands, sessions and restarts; seeded randomized property tests;
 deterministic interleaving tests; and five real multiprocess proofs (dual-generation coexistence,
 worker death with fencing and replacement, coordinator restart, ambiguous migration completion, and
 clean shutdown without orphan processes). No test uses a timeout; a hanging test is treated as a
@@ -432,12 +433,11 @@ A complete downstream project lives in `consumer/` and is built from the install
   labels provenance honestly, but the fabric does not verify a remote peer's claims cryptographically.
 * Integrity digests are deterministic non-cryptographic digests: they detect corruption and
   accidental mismatch, not tampering.
-* `REF_ENABLE_ASAN=ON` instruments first-party targets with the MSVC AddressSanitizer, but this
-  host's Visual Studio Build Tools installation does not include the ASan runtime component
-  (`clang_rt.asan-x86_64.dll`), so the instrumented binaries cannot be loaded here. The strongest
-  validation available on this host is the Debug configuration, which enables the checked STL,
-  iterator debugging and the coordinator's state-lock reentrancy detector; the full suite passes in
-  Debug. Install the "C++ AddressSanitizer" component to run the instrumented configuration.
+* `REF_ENABLE_ASAN=ON` instruments first-party targets with AddressSanitizer. With MSVC this needs the
+  "C++ AddressSanitizer" component of Visual Studio, whose runtime
+  (`clang_rt.asan_dynamic-x86_64.dll`) must be found when the programs start. The Debug configuration
+  adds the checked STL, iterator debugging and the coordinator's state-lock reentrancy detector; the
+  full suite passes in both.
 
 ## License
 

@@ -68,17 +68,21 @@ int main(int argc, char** argv) {
   ref::cli::Arguments arguments(argc, argv);
   ref::WorkerConfig config;
   config.host = arguments.get("host", "127.0.0.1");
-  config.port = static_cast<std::uint16_t>(arguments.number("port", 0));
+  config.port = arguments.port();
   config.component = ref::cli::ident_arg<ref::RuntimeComponentIdTag, 63>(arguments.get("component", "component-a"));
   const auto version = ref::VersionNumber::parse(arguments.get("version", "1.0.0"));
-  config.version.number = version.has_value() ? *version : ref::VersionNumber{1, 0, 0};
+  if (version.has_value()) {
+    config.version.number = *version;
+  } else {
+    arguments.reject("version");
+  }
   config.version.artifact.build = ref::BuildId::from_valid(arguments.get("artifact", "refworker"));
   config.generation = ref::RuntimeGeneration::from_raw(arguments.number("generation", 1));
   config.worker = ref::cli::ident_arg<ref::WorkerIdTag, 63>(arguments.get("worker", "worker-1"));
   config.boot = ref::WorkerBootId::from_raw(arguments.number("boot", 1));
   config.protocol = ref::ProtocolId::from_valid("ref-wire");
-  config.supported_protocols = ref::cli::protocol_set(arguments.get("protocols", "1"));
-  config.supported_schemas = ref::cli::schema_set(arguments.get("schemas", "1"));
+  config.supported_protocols = arguments.generations<ref::ProtocolGenerationTag>("protocols", "1");
+  config.supported_schemas = arguments.generations<ref::SchemaGenerationTag>("schemas", "1");
   config.committed_schema = config.supported_schemas.lowest();
   config.state_path = arguments.get("state");
   config.capability_generation = ref::CapabilityGeneration::from_raw(arguments.number("capability", 1));
@@ -94,6 +98,10 @@ int main(int argc, char** argv) {
   }
   config.features = parse_features(arguments.get("features"));
 
+  if (!arguments.invalid().empty()) {
+    std::fprintf(stderr, "refworker: --%s has an invalid value\n", arguments.invalid().c_str());
+    return 2;
+  }
   if (config.state_path.empty()) {
     std::fprintf(stderr, "refworker: --state <path> is required\n");
     return 2;

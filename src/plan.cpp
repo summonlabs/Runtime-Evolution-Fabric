@@ -101,6 +101,9 @@ Status EvolutionPlan::validate() const noexcept {
   if (cohorts.size() > limits::kCohorts) {
     return Status::failure(ErrorCode::LimitExceeded, "plan declares too many cohorts");
   }
+  if (required_evidence.size() > limits::kExplanationLines) {
+    return Status::failure(ErrorCode::LimitExceeded, "plan requires too many pieces of evidence");
+  }
   if (policy.require_canary && canary_cohort.empty() && stage >= RolloutStage::CanaryCohort &&
       stage != RolloutStage::Superseded && stage != RolloutStage::RolledBack) {
     return Status::failure(ErrorCode::InvalidArgument, "plan requires a canary cohort but declares none");

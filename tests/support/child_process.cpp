@@ -4,6 +4,11 @@
 #include <cstdio>
 #include <cstring>
 
+#if defined(__linux__)
+#include <csignal>
+#include <sys/prctl.h>
+#endif
+
 namespace reftest {
 
 std::string quote_argument(const std::string& argument) {
@@ -31,6 +36,25 @@ std::string quote_argument(const std::string& argument) {
 }
 
 #if defined(_WIN32)
+
+namespace {
+
+// Children belong to a job that ends with this process, however it ends: a test
+// program that crashes or is stopped leaves no coordinator or worker behind.
+HANDLE child_job() {
+  static const HANDLE job = [] {
+    const HANDLE created = CreateJobObjectW(nullptr, nullptr);
+    if (created != nullptr) {
+      JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+      limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+      (void)SetInformationJobObject(created, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+    }
+    return created;
+  }();
+  return job;
+}
+
+}  // namespace
 
 ChildProcess::~ChildProcess() {
   if (started_ && !exited_) kill();
@@ -100,6 +124,7 @@ ref::Status ChildProcess::start(const std::string& executable,
     CloseHandle(parent_stderr_read);
     return ref::Status::failure(ref::ErrorCode::IoFailure, "child process could not be created");
   }
+  (void)AssignProcessToJobObject(child_job(), process_.hProcess);
   stdin_write_ = parent_stdin_write;
   stdout_read_ = parent_stdout_read;
   stderr_read_ = parent_stderr_read;
@@ -247,6 +272,9 @@ ref::Status ChildProcess::start(const std::string& executable,
   const pid_t child = ::fork();
   if (child < 0) return ref::Status::failure(ref::ErrorCode::IoFailure, "fork failed");
   if (child == 0) {
+#if defined(__linux__)
+    ::prctl(PR_SET_PDEATHSIG, SIGKILL);  // no child outlives a test program that crashed
+#endif
     ::dup2(stdin_pipe[0], 0);
     ::dup2(stdout_pipe[1], 1);
     ::dup2(stderr_pipe[1], 2);

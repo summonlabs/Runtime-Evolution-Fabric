@@ -16,8 +16,6 @@ const SchemaId& component_state_schema() {
   return id;
 }
 
-bool same_std_string(const std::string& left, const char* right) { return left == right; }
-
 }  // namespace
 
 const char* to_string(MigrationOutcome outcome) noexcept {
@@ -424,8 +422,6 @@ Status apply_transform(const StateObject& source, const MigrationContract& contr
   }
 }
 
-std::string_view detail_of(const Status& status) { return status.detail(); }
-
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -703,6 +699,22 @@ MigrationResult StateMigrator::reverse(const std::string& path, const MigrationC
     result.outcome = MigrationOutcome::Irreversible;
     result.irreversible = true;
     result.detail = DetailText::from_valid("rollback barrier: reverse migration unavailable");
+    return result;
+  }
+  // The checkpoint replaces the state only while the state is the migrated one.
+  // Applied again after the state went back, it would throw away every change
+  // made since.
+  StateFile current;
+  if (read_state_file(path, current).is_ok() && current.header.generation != reverse_contract.source) {
+    const bool already_reversed = current.header.generation == reverse_contract.target;
+    result.status = already_reversed ? Status::ok()
+                                     : Status::failure(ErrorCode::StaleGeneration,
+                                                       "state file is not at the migrated generation");
+    result.outcome = already_reversed ? MigrationOutcome::NotRequired : MigrationOutcome::RevalidationRequired;
+    result.observed_generation = current.header.generation;
+    result.target_digest = current.header.payload_digest;
+    result.detail = DetailText::from_valid(already_reversed ? "state is already at the rollback generation"
+                                                            : "state generation mismatch");
     return result;
   }
   const std::string checkpoint = checkpoint_path(path);

@@ -100,7 +100,7 @@ class TestWorker {
     client_ = std::make_unique<ref::EvolutionClient>(config);
     handshake_.component = ref::RuntimeComponentId::from_valid("orders");
     handshake_.version.number = ref::VersionNumber{static_cast<std::uint16_t>(generation), 0, 0};
-    handshake_.version.artifact.build = ref::BuildId::from_valid("refworker");
+    handshake_.version.artifact.build = ref::BuildId::from_valid("refworker-gen" + std::to_string(generation));
     handshake_.runtime_generation = ref::RuntimeGeneration::from_raw(generation);
     handshake_.worker = ref::WorkerId::from_valid(worker);
     handshake_.boot = ref::WorkerBootId::from_raw(boot);

@@ -24,9 +24,9 @@ void print_usage() {
       "Read-only:\n"
       "  refcli --tool-version\n"
       "  refcli --state <file> verify\n"
-      "  refcli --state <file> show <components|plans|compatibility|protocols|schemas|gates|migrations|\n"
-      "                               workers|epochs|retirement|snapshots|reconcile|authority>\n"
-      "  refcli --host <h> --port <p> show <kind> [--component <id>]\n"
+      "  refcli --state <file> show <components|plans|compatibility|migrations|gates|retirement>\n"
+      "  refcli --host <h> --port <p> show <components|plans|compatibility|protocols|schemas|gates|migrations|\n"
+      "                               workers|epochs|retirement|snapshots|reconcile|authority> [--component <id>]\n"
       "  refcli --host <h> --port <p> explain [--component <id>]\n"
       "\n"
       "Administrative (mutation):\n"
@@ -35,7 +35,7 @@ void print_usage() {
       "  refcli --host <h> --port <p> admin publish-compatibility --from <n> --to <n>\n"
       "        [--profile compatible|mixed-version] [--aspect-<aspect> <OUTCOME>] [--control-channel ...]\n"
       "  refcli --host <h> --port <p> admin plan --component <id> --candidate <n>\n"
-      "        [--canary <cohort>] [--cohort <cohort>] [--migration <id>:<gen>:<from>:<to>]\n"
+      "        [--canary <cohort>] [--cohorts <csv>] [--migration <id>:<gen>:<from>:<to>]\n"
       "        [--require-migration-barrier] [--require-canary 0|1] [--require-mixed-version 0|1]\n"
       "        [--require-new-writer-barrier 0|1] [--require-old-writer-drain 0|1]\n"
       "  refcli --host <h> --port <p> admin advance --plan <id> --stage <STAGE> [--stage-generation <n>]\n"
@@ -78,6 +78,11 @@ ref::CommandResult send_admin(ref::EvolutionClient& client, ref::MessageType typ
   return result;
 }
 
+int report_invalid(const ref::cli::Arguments& arguments) {
+  std::fprintf(stderr, "refcli: --%s has an invalid value (see --help)\n", arguments.invalid().c_str());
+  return 2;
+}
+
 int run_offline(const std::string& state_path, const std::string& verb, const ref::cli::Arguments& arguments) {
   ref::DurableStore store(state_path);
   if (!store.exists()) {
@@ -108,6 +113,11 @@ int run_offline(const std::string& state_path, const std::string& verb, const re
     return 3;
   }
   const std::string kind = arguments.positional().size() > 1 ? arguments.positional()[1] : "components";
+  if (kind != "components" && kind != "authority" && kind != "plans" && kind != "compatibility" &&
+      kind != "migrations" && kind != "retirement" && kind != "gates") {
+    std::fprintf(stderr, "refcli: '%s' cannot be shown from a state file\n", kind.c_str());
+    return 2;
+  }
   ref::JsonWriter writer;
   writer.begin_object();
   writer.field("status", "OK");
@@ -210,8 +220,6 @@ int run_offline(const std::string& state_path, const std::string& verb, const re
       writer.end_object();
     }
     writer.end_array();
-  } else {
-    writer.field("detail", "unsupported offline query kind");
   }
   writer.end_object();
   std::printf("%s\n", writer.str().c_str());
@@ -240,7 +248,8 @@ int main(int argc, char** argv) {
     }
     ref::ClientConfig config;
     config.host = arguments.get("host", "127.0.0.1");
-    config.port = static_cast<std::uint16_t>(arguments.number("port", 0));
+    config.port = arguments.port();
+    if (!arguments.invalid().empty()) return report_invalid(arguments);
     config.operator_mode = true;
     ref::EvolutionClient client(config);
     ref::ProtocolHandshake handshake;
@@ -303,7 +312,8 @@ int main(int argc, char** argv) {
 
   ref::ClientConfig config;
   config.host = arguments.get("host", "127.0.0.1");
-  config.port = static_cast<std::uint16_t>(arguments.number("port", 0));
+  config.port = arguments.port();
+  if (!arguments.invalid().empty()) return report_invalid(arguments);
   config.operator_mode = true;
   ref::EvolutionClient client(config);
   ref::ProtocolHandshake handshake;
@@ -477,15 +487,17 @@ int main(int argc, char** argv) {
         if (colon == std::string::npos) break;
         start = colon + 1;
       }
-      if (parts.size() == 4) {
-        bool ok = false;
+      // A binding that cannot be read must not become a plan without migration.
+      bool readable = parts.size() == 4 && ref::MigrationId::parse(parts[0]).has_value();
+      const char* const names[] = {"migration_generation", "migration_source", "migration_target"};
+      for (std::size_t i = 0; readable && i < 3; ++i) {
+        const std::uint64_t value = ref::parse_u64(parts[i + 1], readable);
+        (void)payload.set_u64(ref::FieldId::from_valid(names[i]), value);
+      }
+      if (readable) {
         (void)payload.set_ident(ref::FieldId::from_valid("migration"), ref::MigrationId::from_valid(parts[0]));
-        (void)payload.set_generation(ref::FieldId::from_valid("migration_generation"),
-                                     ref::MigrationGeneration::from_raw(ref::parse_u64(parts[1], ok)));
-        (void)payload.set_generation(ref::FieldId::from_valid("migration_source"),
-                                     ref::SchemaGeneration::from_raw(ref::parse_u64(parts[2], ok)));
-        (void)payload.set_generation(ref::FieldId::from_valid("migration_target"),
-                                     ref::SchemaGeneration::from_raw(ref::parse_u64(parts[3], ok)));
+      } else {
+        arguments.reject("migration");
       }
     }
     (void)payload.set_bool(ref::FieldId::from_valid("policy_require_canary"),
@@ -523,6 +535,7 @@ int main(int argc, char** argv) {
     return 2;
   }
 
+  if (!arguments.invalid().empty()) return report_invalid(arguments);
   const ref::CommandResult result = send_admin(client, type, payload);
   std::printf("%s\n", result.json.c_str());
   if (result.status.is_failure()) {

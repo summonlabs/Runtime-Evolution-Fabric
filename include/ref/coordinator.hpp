@@ -87,26 +87,9 @@ struct LiveWorker {
   bool active{false};
   bool draining{false};
   bool fenced{false};
+  bool is_operator{false};  // an administrative session, not a runtime process
   std::uint64_t frames{0};
   EvidenceGeneration evidence{};
-};
-
-// An external side effect that was registered before dispatch. Submission is
-// not completion: an action stays pending until a completion is observed.
-enum class ActionState : std::uint8_t { Registered = 0, Dispatched, Acknowledged, OutcomeUnknown, Abandoned };
-
-struct PendingAction {
-  std::uint64_t action_id{0};
-  EvolutionPlanId plan{};
-  WorkerId worker{};
-  WorkerBootId boot{};
-  MigrationId migration{};
-  MigrationGeneration migration_generation{};
-  SchemaGeneration source{};
-  SchemaGeneration target{};
-  ActionState state{ActionState::Registered};
-  StageGeneration stage{};
-  NoteText detail{};
 };
 
 struct CommandResult {
@@ -240,7 +223,7 @@ class EvolutionCoordinator {
                const CommandResult& result, std::uint32_t extra_flags = 0);
   void close_session(const SessionId& id, bool notify);
   void shutdown_sessions();
-  void mark_session_done(const std::shared_ptr<Session>& session, bool reader);
+  void note_session_progress(Session& session);
   void reap_sessions();
 
   [[nodiscard]] AuthorityView authority_locked(const RuntimeComponentId& component) const;
@@ -259,16 +242,20 @@ class EvolutionCoordinator {
   [[nodiscard]] bool evidence_current_locked(const CompatibilityEdge& edge) const;
   void refresh_worker_authority_locked(const RuntimeComponentId& component);
   void refresh_all_worker_authority_locked();
+  void refresh_session_authority_locked(Session& session);
+  [[nodiscard]] ProtocolGeneration protocol_ceiling_locked(const RuntimeComponentId& component,
+                                                           RuntimeGeneration generation) const;
+  [[nodiscard]] bool migration_is_irreversible_locked(SchemaGeneration source, SchemaGeneration target) const;
+  void record_rollback_locked(const RollbackRecord& record);
   [[nodiscard]] OperationClass derive_operation_class_locked(const RuntimeComponentId& component,
                                                              RuntimeGeneration generation,
                                                              ProtocolGeneration protocol) const;
   [[nodiscard]] Status dispatch_action_locked(const PendingAction& action, WireMessage& payload);
-  [[nodiscard]] Status dispatch_migration_locked(const EvolutionPlan& plan, const WorkerId& worker,
-                                                 const WorkerBootId& boot);
+  [[nodiscard]] Status register_migration_locked(const EvolutionPlan& plan, const LiveWorker& worker);
+  [[nodiscard]] Status dispatch_migration_locked(std::uint64_t action_id);
   [[nodiscard]] Status dispatch_drain_locked(const RuntimeComponentId& component,
                                              RuntimeGeneration generation);
-  [[nodiscard]] Status dispatch_rollback_state_locked(const EvolutionPlan& plan, const WorkerId& worker,
-                                                      const WorkerBootId& boot);
+  void dispatch_rollback_state_locked(const EvolutionPlan& plan);
   [[nodiscard]] Status send_to_worker_locked(const WorkerId& worker, MessageType type,
                                              const WireMessage& payload, const Frame& template_frame);
   [[nodiscard]] ReconcileReport reconcile_locked() const;
@@ -290,7 +277,6 @@ class EvolutionCoordinator {
 
   DurableState durable_{};
   std::map<WorkerId, LiveWorker> live_workers_{};
-  std::vector<PendingAction> pending_actions_{};
   std::vector<AuthoritySnapshot> snapshots_{};
   std::map<SessionId, std::shared_ptr<Session>> sessions_{};
   std::map<WorkerId, SessionId> worker_sessions_{};
@@ -301,7 +287,8 @@ class EvolutionCoordinator {
   std::atomic<bool> fail_persistence_{false};
   std::uint64_t action_counter_{0};
   std::uint64_t session_counter_{0};
-  std::uint64_t frame_counter_{0};
+  std::atomic<std::uint64_t> frame_counter_{0};
+  std::atomic<std::uint64_t> published_epoch_{0};  // coordinator epoch stamped on responses
 
   TcpListener listener_{};
   std::uint16_t listener_port_{0};

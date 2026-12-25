@@ -54,8 +54,17 @@ RuntimeComponentVersion component(std::uint64_t generation, LifecycleState lifec
 
 int main() {
   ComponentRegistry components;
-  (void)components.publish(component(1, LifecycleState::Draining));
-  (void)components.publish(component(2, LifecycleState::Current));
+  // Generation 1 was the current one and is being drained for generation 2.
+  Status prepared = components.publish(component(1, LifecycleState::Current));
+  if (prepared.is_ok()) {
+    prepared = components.set_lifecycle(RuntimeComponentId::from_valid("orders"), RuntimeGeneration::from_raw(1),
+                                        LifecycleState::Draining);
+  }
+  if (prepared.is_ok()) prepared = components.publish(component(2, LifecycleState::Current));
+  if (prepared.is_failure()) {
+    std::printf("setup failed: %s\n", prepared.to_string().c_str());
+    return 1;
+  }
 
   CompatibilityMatrix matrix;
   CompatibilityEdge edge;

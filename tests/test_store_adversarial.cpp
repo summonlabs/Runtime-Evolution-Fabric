@@ -12,11 +12,6 @@ using reftest::TempDir;
 
 namespace {
 
-std::string read_all(const std::string& path) {
-  std::ifstream stream(path, std::ios::binary);
-  return std::string((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
-}
-
 void write_all(const std::string& path, const std::string& bytes) {
   std::ofstream stream(path, std::ios::binary | std::ios::trunc);
   stream.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
@@ -257,7 +252,7 @@ REF_TEST(wire, valid_frame_round_trips) {
   REF_CHECK_EQ(decoded.header.boot.raw(), 1ull);
   WireMessage decoded_body;
   REF_CHECK_STATUS_OK(WireMessage::decode(decoded.payload, decoded_body));
-  REF_CHECK_EQ(*decoded_body.text(FieldId::from_valid("query")), std::string_view("components"));
+  REF_CHECK(decoded_body.text(FieldId::from_valid("query")) == std::string_view("components"));
 }
 
 REF_TEST(wire, adversarial_frames_are_rejected_before_interpretation) {

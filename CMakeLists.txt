@@ -126,7 +126,7 @@ set_target_properties(RuntimeEvolutionFabric PROPERTIES
   SOVERSION ${PROJECT_VERSION_MAJOR}
   POSITION_INDEPENDENT_CODE ON)
 
-if(MSVC)
+if(WIN32)
   # Winsock is required by the framed TCP transport; it is a system library and
   # is safe to export verbatim.
   target_link_libraries(RuntimeEvolutionFabric PUBLIC ws2_32)

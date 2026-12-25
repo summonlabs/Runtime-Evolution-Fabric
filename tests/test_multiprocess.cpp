@@ -219,10 +219,10 @@ Status advance(RealFabric& fabric, const char* stage) {
 REF_TEST(multiprocess, real_dual_generation_coexistence_and_negotiation) {
   TempDir dir("mp-dual");
   RealFabric fabric(dir, "dual");
-  REF_CHECK_STATUS_OK(fabric.start_coordinator());
+  REF_REQUIRE_STATUS_OK(fabric.start_coordinator());
   RealFabric::WorkerHandle* gen1 = nullptr;
   RealFabric::WorkerHandle* gen2 = nullptr;
-  REF_CHECK_STATUS_OK(bootstrap_mixed_version(fabric, gen1, gen2));
+  REF_REQUIRE_STATUS_OK(bootstrap_mixed_version(fabric, gen1, gen2));
   REF_NOTE("generation 1 process: " + gen1->ready.at("worker") + " protocol=" + gen1->ready.at("protocol"));
   REF_NOTE("generation 2 process: " + gen2->ready.at("worker") + " protocol=" + gen2->ready.at("protocol"));
 
@@ -255,10 +255,10 @@ REF_TEST(multiprocess, real_dual_generation_coexistence_and_negotiation) {
 REF_TEST(multiprocess, real_worker_death_fencing_and_replacement) {
   TempDir dir("mp-death");
   RealFabric fabric(dir, "death");
-  REF_CHECK_STATUS_OK(fabric.start_coordinator());
+  REF_REQUIRE_STATUS_OK(fabric.start_coordinator());
   RealFabric::WorkerHandle* gen1 = nullptr;
   RealFabric::WorkerHandle* gen2 = nullptr;
-  REF_CHECK_STATUS_OK(bootstrap_mixed_version(fabric, gen1, gen2));
+  REF_REQUIRE_STATUS_OK(bootstrap_mixed_version(fabric, gen1, gen2));
 
   // Real OS process death.
   const std::uint32_t dead_pid = gen1->process.process_id();
@@ -282,7 +282,7 @@ REF_TEST(multiprocess, real_worker_death_fencing_and_replacement) {
 
   // A replacement incarnation with a fresh boot identity is accepted.
   RealFabric::WorkerHandle* replacement = nullptr;
-  REF_CHECK_STATUS_OK(fabric.start_worker("worker-a", 2, 1, "1", "1", "refworker-gen1", replacement));
+  REF_REQUIRE_STATUS_OK(fabric.start_worker("worker-a", 2, 1, "1", "1", "refworker-gen1", replacement));
   REF_CHECK(replacement->process.running());
   REF_CHECK_EQ(replacement->ready.at("boot"), std::string("2"));
   const CliResult boots = fabric.cli({"show", "retirement"});
@@ -295,10 +295,10 @@ REF_TEST(multiprocess, real_worker_death_fencing_and_replacement) {
 REF_TEST(multiprocess, real_coordinator_restart_preserves_history_and_refuses_old_epochs) {
   TempDir dir("mp-restart");
   RealFabric fabric(dir, "restart");
-  REF_CHECK_STATUS_OK(fabric.start_coordinator());
+  REF_REQUIRE_STATUS_OK(fabric.start_coordinator());
   RealFabric::WorkerHandle* gen1 = nullptr;
   RealFabric::WorkerHandle* gen2 = nullptr;
-  REF_CHECK_STATUS_OK(bootstrap_mixed_version(fabric, gen1, gen2));
+  REF_REQUIRE_STATUS_OK(bootstrap_mixed_version(fabric, gen1, gen2));
   REF_CHECK_STATUS_OK(advance(fabric, "COMPATIBILITY_PROVEN"));
   REF_CHECK_STATUS_OK(advance(fabric, "CANARY_COHORT"));
 
@@ -307,7 +307,7 @@ REF_TEST(multiprocess, real_coordinator_restart_preserves_history_and_refuses_ol
   REF_NOTE("epochs before restart: " + before.output);
 
   // Real coordinator process restart against the same durable state file.
-  REF_CHECK_STATUS_OK(fabric.restart_coordinator());
+  REF_REQUIRE_STATUS_OK(fabric.restart_coordinator());
 
   const CliResult after = fabric.cli({"show", "epochs"});
   REF_CHECK(after.ok());
@@ -344,10 +344,10 @@ REF_TEST(multiprocess, real_coordinator_restart_preserves_history_and_refuses_ol
 REF_TEST(multiprocess, real_filesystem_migration_with_ambiguous_completion) {
   TempDir dir("mp-migration");
   RealFabric fabric(dir, "migration");
-  REF_CHECK_STATUS_OK(fabric.start_coordinator());
+  REF_REQUIRE_STATUS_OK(fabric.start_coordinator());
   RealFabric::WorkerHandle* gen1 = nullptr;
   RealFabric::WorkerHandle* gen2 = nullptr;
-  REF_CHECK_STATUS_OK(bootstrap_mixed_version(fabric, gen1, gen2));
+  REF_REQUIRE_STATUS_OK(bootstrap_mixed_version(fabric, gen1, gen2));
   REF_CHECK_STATUS_OK(advance(fabric, "COMPATIBILITY_PROVEN"));
   REF_CHECK_STATUS_OK(advance(fabric, "CANARY_COHORT"));
   REF_CHECK_STATUS_OK(advance(fabric, "MIXED_VERSION_COHORT"));
@@ -360,7 +360,7 @@ REF_TEST(multiprocess, real_filesystem_migration_with_ambiguous_completion) {
   }();
   REF_CHECK_STATUS_OK(killed);
   RealFabric::WorkerHandle* crasher = nullptr;
-  REF_CHECK_STATUS_OK(fabric.start_worker("worker-b", 2, 2, "1,2", "1,2", "refworker-gen2", crasher,
+  REF_REQUIRE_STATUS_OK(fabric.start_worker("worker-b", 2, 2, "1,2", "1,2", "refworker-gen2", crasher,
                                           /*crash_after_migration=*/true, migration_state));
   REF_CHECK_STATUS_OK(advance(fabric, "MIGRATION_BARRIER"));
 
@@ -385,7 +385,7 @@ REF_TEST(multiprocess, real_filesystem_migration_with_ambiguous_completion) {
   // A replacement worker inspects the real state file and reports what it sees;
   // the coordinator then concludes that the migration committed exactly once.
   RealFabric::WorkerHandle* replacement = nullptr;
-  REF_CHECK_STATUS_OK(fabric.start_worker("worker-b", 3, 2, "1,2", "1,2", "refworker-gen2", replacement,
+  REF_REQUIRE_STATUS_OK(fabric.start_worker("worker-b", 3, 2, "1,2", "1,2", "refworker-gen2", replacement,
                                           false, migration_state));
   const CliResult migrations = fabric.cli({"show", "migrations"});
   REF_CHECK(migrations.ok());
@@ -399,6 +399,10 @@ REF_TEST(multiprocess, real_filesystem_migration_with_ambiguous_completion) {
   REF_CHECK(drained.ok());
   // Authority can advance only after the migration is known to be complete and
   // the old writers are out of the way.
+  // The old worker is a writer until it has reported its drain complete.
+  while (!fabric.cli({"show", "workers"}).contains("\"drained\": true")) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
   REF_CHECK_STATUS_OK(advance(fabric, "NEW_WRITER_ENABLED"));
   const CliResult promoted = fabric.cli({"show", "authority", "--component", "orders"});
   REF_CHECK(promoted.ok());
@@ -411,20 +415,40 @@ REF_TEST(multiprocess, real_filesystem_migration_with_ambiguous_completion) {
 REF_TEST(multiprocess, real_shutdown_leaves_no_orphan_processes) {
   TempDir dir("mp-shutdown");
   RealFabric fabric(dir, "shutdown");
-  REF_CHECK_STATUS_OK(fabric.start_coordinator());
+  REF_REQUIRE_STATUS_OK(fabric.start_coordinator());
   RealFabric::WorkerHandle* gen1 = nullptr;
   RealFabric::WorkerHandle* gen2 = nullptr;
-  REF_CHECK_STATUS_OK(bootstrap_mixed_version(fabric, gen1, gen2));
+  REF_REQUIRE_STATUS_OK(bootstrap_mixed_version(fabric, gen1, gen2));
 
   // A graceful stop closes the listener and every session, which makes the
   // workers observe end of stream and exit on their own.
   REF_CHECK_STATUS_OK(fabric.stop_coordinator());
-  for (int attempt = 0; attempt < 100 && (gen1->process.running() || gen2->process.running());
-       ++attempt) {
+  while (gen1->process.running() || gen2->process.running()) {
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
   REF_CHECK(!gen1->process.running());
   REF_CHECK(!gen2->process.running());
   REF_CHECK_EQ(gen1->process.exit_code(), 0);
   REF_CHECK_EQ(gen2->process.exit_code(), 0);
+}
+
+REF_TEST(multiprocess, the_cli_refuses_values_it_cannot_read) {
+  TempDir dir("mp-cli");
+  RealFabric fabric(dir, "cli");
+  REF_REQUIRE_STATUS_OK(fabric.start_coordinator());
+  // 65536 more than the real port must not reach the real port.
+  const CliResult wrapped =
+      run_cli({"--host", "127.0.0.1", "--port", std::to_string(65536 + fabric.port()), "show", "epochs"});
+  REF_CHECK_EQ(wrapped.exit_code, 2);
+  REF_CHECK_EQ(fabric.cli({"admin", "fence", "--worker", "worker-a", "--boot", "1x"}).exit_code, 2);
+  // A migration that cannot be read must not become a plan without one.
+  REF_CHECK_EQ(fabric.cli({"admin", "plan", "--component", "orders", "--candidate", "2", "--canary", "canary-a",
+                           "--migration", "migration-1-2:1:2"})
+                   .exit_code,
+               2);
+  REF_CHECK_EQ(fabric.cli({"show", "no-such-kind"}).exit_code, 4);
+  REF_CHECK_STATUS_OK(fabric.stop_coordinator());
+  const std::string state = dir.file("cli.state");
+  REF_CHECK_EQ(run_cli({"--state", state, "show", "components"}).exit_code, 0);
+  REF_CHECK_EQ(run_cli({"--state", state, "show", "workers"}).exit_code, 2);
 }

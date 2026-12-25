@@ -46,13 +46,36 @@ class Arguments {
     return it == values_.end() ? std::move(fallback) : it->second;
   }
 
+  // A value that is not a number is remembered: the program refuses the command
+  // line instead of going on with the fallback.
   [[nodiscard]] std::uint64_t number(std::string_view name, std::uint64_t fallback = 0) const {
     const auto it = values_.find(std::string(name));
     if (it == values_.end()) return fallback;
     bool ok = false;
     const std::uint64_t value = parse_u64(it->second, ok);
+    if (!ok) reject(name);
     return ok ? value : fallback;
   }
+
+  [[nodiscard]] std::uint16_t port() const {
+    const std::uint64_t value = number("port", 0);
+    if (value > 0xFFFFu) reject("port");
+    return static_cast<std::uint16_t>(value);
+  }
+
+  // A generation list given as "1,2,3".
+  template <class Tag>
+  [[nodiscard]] GenerationSet<Tag> generations(std::string_view name, const std::string& fallback) const {
+    GenerationSet<Tag> set;
+    if (decode_generation_set(get(name, fallback), set).is_failure()) reject(name);
+    return set;
+  }
+
+  void reject(std::string_view name) const {
+    if (invalid_.empty()) invalid_ = std::string(name);
+  }
+  // Name of the first option whose value could not be read, or empty.
+  [[nodiscard]] const std::string& invalid() const { return invalid_; }
 
   [[nodiscard]] const std::vector<std::string>& positional() const { return positional_; }
   [[nodiscard]] const std::vector<std::string>& flags() const { return flags_; }
@@ -61,23 +84,12 @@ class Arguments {
   std::map<std::string, std::string> values_{};
   std::vector<std::string> flags_{};
   std::vector<std::string> positional_{};
+  mutable std::string invalid_{};
 };
 
 template <class Tag, std::uint16_t Capacity>
 [[nodiscard]] Ident<Tag, Capacity> ident_arg(const std::string& value) {
   return Ident<Tag, Capacity>::from_valid(value);
-}
-
-[[nodiscard]] inline GenerationSet<ProtocolGenerationTag> protocol_set(const std::string& csv) {
-  GenerationSet<ProtocolGenerationTag> set;
-  (void)decode_generation_set(csv, set);
-  return set;
-}
-
-[[nodiscard]] inline GenerationSet<SchemaGenerationTag> schema_set(const std::string& csv) {
-  GenerationSet<SchemaGenerationTag> set;
-  (void)decode_generation_set(csv, set);
-  return set;
 }
 
 }  // namespace ref::cli

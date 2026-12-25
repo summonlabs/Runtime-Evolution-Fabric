@@ -37,6 +37,13 @@ Status EvolutionClient::connect(const ProtocolHandshake& handshake, HandshakeOut
   connection.set_no_delay();
   connection_ = std::move(connection);
   connected_ = true;
+  deferred_.clear();
+  return renegotiate(handshake, outcome);
+}
+
+Status EvolutionClient::renegotiate(const ProtocolHandshake& handshake, HandshakeOutcome& outcome) {
+  outcome = HandshakeOutcome{};
+  if (!connected_) return Status::failure(ErrorCode::IoFailure, "client is not connected");
   Frame hello;
   hello.header.type = MessageType::Hello;
   hello.header.flags = config_.operator_mode ? kFrameFlagOperator : kFrameFlagNone;
@@ -91,11 +98,8 @@ Status EvolutionClient::connect(const ProtocolHandshake& handshake, HandshakeOut
     return sent;
   }
   Frame response;
-  const Status received = recv_frame(connection_, response);
-  if (received.is_failure()) {
-    close();
-    return received;
-  }
+  const Status received = receive_response(response);
+  if (received.is_failure()) return received;
   WireMessage body;
   const Status decoded = WireMessage::decode(response.payload, body);
   if (decoded.is_failure()) {
@@ -155,13 +159,54 @@ Status EvolutionClient::send_raw(const Frame& frame, Frame& response, WireMessag
     outbound.header.flags = kFrameFlagOperator;
   }
   const Status sent = send_frame(connection_, outbound);
-  if (sent.is_failure()) return sent;
-  const Status received = recv_frame(connection_, response);
-  if (received.is_failure()) {
+  if (sent.is_failure()) {
+    // Part of the frame may be on the stream: nothing sent after it could be
+    // understood.
     close();
-    return received;
+    return sent;
   }
-  return WireMessage::decode(response.payload, body);
+  const Status received = receive_response(response);
+  if (received.is_failure()) return received;
+  const Status decoded = WireMessage::decode(response.payload, body);
+  if (decoded.is_failure()) {
+    close();
+    return decoded;
+  }
+  if (response.header.type == MessageType::NegotiateProtocolAck &&
+      body.u64(FieldId::from_valid("negotiated_protocol")).has_value()) {
+    peer_.agreed_protocol = ProtocolGeneration::from_raw(field_u64(body, "negotiated_protocol"));
+    const auto operation = parse_operation_class(field_text(body, "operation_class"));
+    if (operation.has_value()) peer_.operation = *operation;
+  }
+  return Status::ok();
+}
+
+Status EvolutionClient::receive_response(Frame& response) {
+  while (true) {
+    const Status received = recv_frame(connection_, response);
+    if (received.is_failure()) {
+      close();
+      return received;
+    }
+    if (response.is_response()) return Status::ok();
+    if (deferred_.size() >= limits::kEventQueueDepth) {
+      close();
+      return Status::failure(ErrorCode::QueueFull, "too many coordinator requests while waiting for a response");
+    }
+    deferred_.push_back(std::move(response));
+  }
+}
+
+Status EvolutionClient::next_frame(Frame& frame) {
+  if (!deferred_.empty()) {
+    frame = std::move(deferred_.front());
+    deferred_.pop_front();
+    return Status::ok();
+  }
+  if (!connected_) return Status::failure(ErrorCode::IoFailure, "client is not connected");
+  const Status received = recv_frame(connection_, frame);
+  if (received.is_failure()) close();
+  return received;
 }
 
 HandshakeOutcome parse_handshake_ack(const Frame& response, const WireMessage& body) {

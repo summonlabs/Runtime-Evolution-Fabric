@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -55,6 +56,15 @@ class EvolutionClient {
 
   // Connects, sends HELLO and waits for HELLO_ACK.
   [[nodiscard]] Status connect(const ProtocolHandshake& handshake, HandshakeOutcome& outcome);
+
+  // Repeats the handshake on the open connection, for example after the rollout
+  // moved to another evolution epoch.
+  [[nodiscard]] Status renegotiate(const ProtocolHandshake& handshake, HandshakeOutcome& outcome);
+
+  // The next coordinator-initiated frame: one that arrived while a request was
+  // waiting for its response, or else the next one on the connection.
+  [[nodiscard]] Status next_frame(Frame& frame);
+
   void close() noexcept;
   [[nodiscard]] bool connected() const noexcept { return connected_; }
 
@@ -83,8 +93,13 @@ class EvolutionClient {
   ClientConfig config_;
   TcpConnection connection_;
   PeerIdentity peer_{};
+  std::deque<Frame> deferred_{};
   std::uint64_t sequence_{0};
   bool connected_{false};
+
+  // Reads up to the response of the request just sent. Coordinator-initiated
+  // frames share the connection and are kept for next_frame().
+  [[nodiscard]] Status receive_response(Frame& response);
 };
 
 // Parses a HELLO_ACK body into a structured outcome.

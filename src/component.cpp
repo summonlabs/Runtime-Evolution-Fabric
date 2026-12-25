@@ -170,6 +170,21 @@ Status RuntimeComponentVersion::validate() const noexcept {
       return Status::failure(ErrorCode::InvalidArgument, "migration source equals target generation");
     }
   }
+  // The durable image refuses longer lists and half-set or inverted ranges when
+  // it is read, so a version that has them must not be written either.
+  if (migrations.size() > limits::kMessageFields || features.size() > limits::kFeatureGates ||
+      peers.size() > limits::kRuntimeComponents) {
+    return Status::failure(ErrorCode::LimitExceeded,
+                           "component declares too many migrations, features or peer requirements");
+  }
+  const auto storable = [](const RuntimeGenerationRange& range) {
+    return range.min.is_set() == range.max.is_set() && (!range.is_set() || range.is_valid());
+  };
+  bool ranges_storable = storable(rollback.target_window) && storable(compatible_generations);
+  for (const auto& peer : peers) ranges_storable = ranges_storable && storable(peer.generations);
+  if (!ranges_storable) {
+    return Status::failure(ErrorCode::InvalidArgument, "component declares a half-set or inverted range");
+  }
   if (rollback.supported && !rollback.target_window.is_valid()) {
     return Status::failure(ErrorCode::InvalidArgument, "rollback window is not a valid range");
   }

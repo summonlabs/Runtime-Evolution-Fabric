@@ -6,6 +6,7 @@
 // unauthorized, stale or malformed frame is rejected before it can mutate
 // anything.
 #include <algorithm>
+#include <chrono>
 
 #include "coordinator_internal.hpp"
 #include "ref/coordinator.hpp"
@@ -45,47 +46,138 @@ bool peer_is_loopback(std::uintptr_t handle) {
   return (host >> 24) == 127;
 }
 
-std::vector<FeatureSupport> decode_features(std::string_view text) {
-  std::vector<FeatureSupport> features;
+Status decode_features(std::string_view text, std::vector<FeatureSupport>& features) {
   std::size_t start = 0;
-  while (start < text.size() && features.size() < limits::kFeatureGates) {
+  while (start < text.size()) {
     const std::size_t comma = text.find(',', start);
     const std::size_t end = comma == std::string_view::npos ? text.size() : comma;
     const std::string_view entry = text.substr(start, end - start);
     const std::size_t first = entry.find(':');
     const std::size_t second = first == std::string_view::npos ? std::string_view::npos : entry.find(':', first + 1);
-    if (first != std::string_view::npos) {
-      FeatureSupport support;
-      support.feature = FeatureGateId::from_valid(entry.substr(0, first));
-      bool ok = false;
-      if (second != std::string_view::npos) {
-        support.generation = FeatureGateGeneration::from_raw(parse_u64(entry.substr(first + 1, second - first - 1), ok));
-        const std::string_view flags = entry.substr(second + 1);
-        support.can_publish = flags.find('p') != std::string_view::npos;
-        support.can_consume = flags.find('c') != std::string_view::npos;
-      } else {
-        support.generation = FeatureGateGeneration::from_raw(parse_u64(entry.substr(first + 1), ok));
-      }
-      if (!support.feature.empty()) features.push_back(support);
+    FeatureSupport support;
+    support.feature = FeatureGateId::from_valid(entry.substr(0, first));
+    bool ok = false;
+    if (second != std::string_view::npos) {
+      support.generation = FeatureGateGeneration::from_raw(parse_u64(entry.substr(first + 1, second - first - 1), ok));
+      const std::string_view flags = entry.substr(second + 1);
+      support.can_publish = flags.find('p') != std::string_view::npos;
+      support.can_consume = flags.find('c') != std::string_view::npos;
+    } else if (first != std::string_view::npos) {
+      support.generation = FeatureGateGeneration::from_raw(parse_u64(entry.substr(first + 1), ok));
     }
+    if (!ok || support.feature.empty()) {
+      return Status::failure(ErrorCode::InvalidArgument, "feature list entry is not <id>:<generation>[:<flags>]");
+    }
+    if (features.size() >= limits::kFeatureGates) {
+      return Status::failure(ErrorCode::LimitExceeded, "feature list exceeds its bound");
+    }
+    features.push_back(support);
     if (comma == std::string_view::npos) break;
     start = comma + 1;
   }
-  return features;
+  return Status::ok();
 }
 
-std::string encode_features(const std::vector<FeatureSupport>& features) {
-  std::string out;
-  for (const auto& feature : features) {
-    if (!out.empty()) out += ',';
-    out += feature.feature.str();
-    out += ':';
-    out += std::to_string(feature.generation.raw());
-    out += ':';
-    if (feature.can_publish) out += 'p';
-    if (feature.can_consume) out += 'c';
+Status decode_migrations(std::string_view text, std::vector<MigrationCapability>& migrations) {
+  std::size_t start = 0;
+  while (start < text.size()) {
+    const std::size_t comma = text.find(',', start);
+    const std::size_t end = comma == std::string_view::npos ? text.size() : comma;
+    const std::string_view entry = text.substr(start, end - start);
+    const std::size_t first = entry.find(':');
+    const std::size_t second = first == std::string_view::npos ? std::string_view::npos : entry.find(':', first + 1);
+    MigrationCapability capability;
+    capability.id = MigrationId::from_valid(entry.substr(0, first));
+    capability.schema = internal::component_state_schema_id();
+    capability.reversible = true;
+    capability.generation = MigrationGeneration::first();
+    bool source_ok = false;
+    bool target_ok = false;
+    if (second != std::string_view::npos) {
+      capability.source =
+          SchemaGeneration::from_raw(parse_u64(entry.substr(first + 1, second - first - 1), source_ok));
+      capability.target = SchemaGeneration::from_raw(parse_u64(entry.substr(second + 1), target_ok));
+    }
+    if (!source_ok || !target_ok || capability.id.empty()) {
+      return Status::failure(ErrorCode::InvalidArgument, "migration list entry is not <id>:<source>:<target>");
+    }
+    if (migrations.size() >= limits::kMessageFields) {
+      return Status::failure(ErrorCode::LimitExceeded, "migration list exceeds its bound");
+    }
+    migrations.push_back(capability);
+    if (comma == std::string_view::npos) break;
+    start = comma + 1;
   }
-  return out;
+  return Status::ok();
+}
+
+// Reads the lists and names of a request and remembers the first one that cannot
+// be read. Such a request is refused as a whole: a support set that lost a
+// member, or a default in place of an unknown name, would be recorded as if the
+// peer had declared it.
+class RequestReader {
+ public:
+  explicit RequestReader(const WireMessage& message) : message_(&message) {}
+  [[nodiscard]] const Status& status() const noexcept { return status_; }
+
+  template <class Tag>
+  bool generations(const char* name, GenerationSet<Tag>& out) {
+    const auto text = message_->text(internal::field_id(name));
+    if (text.has_value()) note(decode_generation_set(*text, out));
+    return text.has_value();
+  }
+
+  template <class Value, class Parse>
+  bool name(const char* field, Parse parse, Value& out) {
+    const auto text = message_->text(internal::field_id(field));
+    if (!text.has_value()) return false;
+    const auto parsed = parse(*text);
+    if (parsed.has_value()) {
+      out = *parsed;
+    } else {
+      note(Status::failure(ErrorCode::InvalidArgument, std::string("field has an unknown value: ") + field));
+    }
+    return true;
+  }
+
+  void version(RuntimeVersionId& out) {
+    (void)name("version", [](std::string_view text) { return VersionNumber::parse(text); }, out.number);
+    const auto artifact = message_->text(internal::field_id("artifact"));
+    if (artifact.has_value() && !artifact->empty()) {
+      (void)name("artifact", [](std::string_view text) { return BuildId::parse(text); }, out.artifact.build);
+    }
+  }
+
+  void features(std::vector<FeatureSupport>& out) {
+    const auto text = message_->text(internal::field_id("features"));
+    if (text.has_value()) note(decode_features(*text, out));
+  }
+
+  void migrations(std::vector<MigrationCapability>& out) {
+    const auto text = message_->text(internal::field_id("migrations"));
+    if (text.has_value()) note(decode_migrations(*text, out));
+  }
+
+ private:
+  void note(const Status& status) {
+    if (status_.is_ok()) status_ = status;
+  }
+
+  const WireMessage* message_;
+  Status status_{};
+};
+
+// The capability generation travels as a number, like every other generation.
+// Its text form is accepted as well.
+std::optional<std::uint64_t> capability_field(const WireMessage& message) {
+  const FieldId name = internal::field_id("capability_generation");
+  const auto number = message.u64(name);
+  if (number.has_value()) return number;
+  const auto text = message.text(name);
+  if (!text.has_value()) return std::nullopt;
+  bool ok = false;
+  const std::uint64_t value = parse_u64(*text, ok);
+  return ok ? std::optional<std::uint64_t>(value) : std::nullopt;
 }
 
 }  // namespace
@@ -104,6 +196,7 @@ struct EvolutionCoordinator::Session {
   // thread, never on one of its own threads. Destroying a session on its own
   // reader thread would destroy a joinable std::thread and terminate the
   // process, so the design forbids it.
+  std::atomic<bool> threads_stored{false};
   std::atomic<bool> reader_done{false};
   std::atomic<bool> writer_done{false};
   std::atomic<bool> reap_ready{false};
@@ -127,20 +220,28 @@ EvolutionCoordinator::~EvolutionCoordinator() { stop(); }
 
 Status EvolutionCoordinator::start() {
   if (running_.load()) return Status::failure(ErrorCode::Conflict, "coordinator is already running");
-  {
-    internal::StateLockGuard guard(state_mutex_, state_lock_owner_);
-    const Status loaded = load_durable_locked();
-    if (loaded.is_failure()) return loaded;
-  }
-  Status bootstrap = install_builtin_protocols();
-  if (bootstrap.is_failure()) return bootstrap;
-  bootstrap = install_builtin_schemas();
-  if (bootstrap.is_failure()) return bootstrap;
-  bootstrap = install_builtin_features();
-  if (bootstrap.is_failure()) return bootstrap;
-
+  // The port comes first: a start that cannot serve, for example because another
+  // coordinator is running, must not touch the durable state or its epoch.
   const Status opened = listener_.open(config_.bind_host, config_.port);
   if (opened.is_failure()) return opened;
+  const Status recovered = [this] {
+    {
+      internal::StateLockGuard guard(state_mutex_, state_lock_owner_);
+      const Status loaded = load_durable_locked();
+      if (loaded.is_failure()) return loaded;
+    }
+    Status bootstrap = install_builtin_protocols();
+    if (bootstrap.is_ok()) bootstrap = install_builtin_schemas();
+    if (bootstrap.is_ok()) bootstrap = install_builtin_features();
+    return bootstrap;
+  }();
+  if (recovered.is_failure()) {
+    listener_.close();
+    return recovered;
+  }
+  // stop() closes the event queue, so every start gets a new one.
+  events_ = std::make_unique<BoundedQueue<Event>>(config_.event_queue_depth);
+  finished_sessions_ = 0;
   listener_port_ = listener_.port();
   running_ = true;
   accept_thread_ = std::thread([this] { accept_loop(); });
@@ -161,9 +262,10 @@ void EvolutionCoordinator::stop() {
   // shutdown_sessions() has not seen, or join one that shutdown_sessions() is
   // joining as well.
   if (accept_thread_.joinable()) accept_thread_.join();
-  shutdown_sessions();
+  // The event thread reaps finished sessions as well, so it ends next.
   if (events_ != nullptr) events_->close();
   if (event_thread_.joinable()) event_thread_.join();
+  shutdown_sessions();
   listener_port_ = 0;
 }
 
@@ -177,11 +279,12 @@ void EvolutionCoordinator::shutdown_sessions() {
       sessions.push_back(session);
     }
   }
-  // Close sockets and queues first so blocked reads and writes return, then
-  // join outside every lock.
+  // Interrupt sockets and close queues first so blocked reads and writes return,
+  // then join outside every lock. The sockets are closed with their sessions,
+  // when no thread can be using them.
   for (const auto& session : sessions) {
     session->closed = true;
-    session->connection.close();
+    session->connection.interrupt();
     session->outgoing->close();
   }
   for (const auto& session : sessions) {
@@ -205,14 +308,9 @@ void EvolutionCoordinator::refresh_worker_authority_locked(const RuntimeComponen
   std::lock_guard<std::mutex> guard(connections_mutex_);
   for (auto& [id, session] : sessions_) {
     (void)id;
-    if (session == nullptr) continue;
+    if (session == nullptr || !session->handshaked) continue;
     if (session->peer.component != component) continue;
-    if (!session->handshaked) continue;
-    const OperationClass operation = derive_operation_class_locked(
-        component, session->peer.runtime_generation, session->peer.agreed_protocol);
-    session->peer.operation = operation;
-    const auto live = live_workers_.find(session->peer.worker);
-    if (live != live_workers_.end()) live->second.operation = operation;
+    refresh_session_authority_locked(*session);
   }
 }
 
@@ -221,26 +319,31 @@ void EvolutionCoordinator::refresh_all_worker_authority_locked() {
   for (auto& [id, session] : sessions_) {
     (void)id;
     if (session == nullptr || !session->handshaked) continue;
-    const OperationClass operation = derive_operation_class_locked(
-        session->peer.component, session->peer.runtime_generation, session->peer.agreed_protocol);
-    session->peer.operation = operation;
-    const auto live = live_workers_.find(session->peer.worker);
-    if (live != live_workers_.end()) live->second.operation = operation;
+    refresh_session_authority_locked(*session);
   }
 }
 
-void EvolutionCoordinator::mark_session_done(const std::shared_ptr<Session>& session, bool reader) {
-  if (reader) {
-    session->reader_done = true;
-  } else {
-    session->writer_done = true;
-  }
-  if (session->reader_done.load() && session->writer_done.load()) {
-    bool expected = false;
-    if (session->reap_ready.compare_exchange_strong(expected, true)) {
-      finished_sessions_.fetch_add(1);
-    }
-  }
+void EvolutionCoordinator::refresh_session_authority_locked(Session& session) {
+  PeerIdentity& peer = session.peer;
+  peer.registered = durable_.components.find(peer.component, peer.runtime_generation) != nullptr;
+  // The authority of an operator comes from its flag, not from a generation.
+  peer.operation = peer.is_operator ? OperationClass::FullMutation
+                                    : derive_operation_class_locked(peer.component, peer.runtime_generation,
+                                                                    peer.agreed_protocol);
+  const auto live = live_workers_.find(peer.worker);
+  if (live != live_workers_.end() && live->second.session == session.id) live->second.operation = peer.operation;
+}
+
+void EvolutionCoordinator::note_session_progress(Session& session) {
+  // Called when a thread of the session ends and when the accept thread has
+  // stored both of them. Only then can the reaper join them.
+  if (!session.threads_stored.load() || !session.reader_done.load() || !session.writer_done.load()) return;
+  bool expected = false;
+  if (!session.reap_ready.compare_exchange_strong(expected, true)) return;
+  finished_sessions_.fetch_add(1);
+  // The event thread may be idle. An empty event wakes it to reap the session,
+  // so a worker that has gone does not count as live until the next frame.
+  (void)events_->offer(Event{});
 }
 
 void EvolutionCoordinator::reap_sessions() {
@@ -268,7 +371,7 @@ void EvolutionCoordinator::reap_sessions() {
       live_workers_.erase(session->peer.worker);
     }
   }
-  if (!done.empty()) finished_sessions_.store(0);
+  finished_sessions_.fetch_sub(done.size());
 }
 
 // ---------------------------------------------------------------------------
@@ -280,30 +383,36 @@ void EvolutionCoordinator::accept_loop() {
     TcpConnection connection;
     const Status accepted = listener_.accept(connection);
     if (!running_.load()) break;
-    if (accepted.is_failure()) continue;
+    if (accepted.is_failure()) {
+      // Out of descriptors, for example: serving goes on, without spinning.
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      continue;
+    }
     connection.set_no_delay();
 
     auto session = std::make_shared<Session>();
     session->connection = std::move(connection);
     session->loopback = peer_is_loopback(session->connection.native_handle());
     session->outgoing = std::make_unique<BoundedQueue<Frame>>(kSessionQueueDepth);
+    bool admitted = false;
     {
       std::lock_guard<std::mutex> guard(connections_mutex_);
-      if (sessions_.size() >= limits::kConnections) {
-        session->closed = true;
-        session->connection.close();
-        internal::StateLockGuard state_guard(state_mutex_, state_lock_owner_);
-        ++stats_.connections_rejected;
-        continue;
+      admitted = sessions_.size() < limits::kConnections;
+      if (admitted) {
+        session->id = SessionId::from_valid("s-" + std::to_string(++session_counter_));
+        sessions_[session->id] = session;
       }
-      session->id = SessionId::from_valid("s-" + std::to_string(++session_counter_));
-      sessions_[session->id] = session;
-      internal::StateLockGuard state_guard(state_mutex_, state_lock_owner_);
-      ++stats_.connections_accepted;
     }
+    {
+      // After connections_mutex_ is released: the state lock comes before it.
+      internal::StateLockGuard state_guard(state_mutex_, state_lock_owner_);
+      ++(admitted ? stats_.connections_accepted : stats_.connections_rejected);
+    }
+    if (!admitted) continue;
     session->reader = std::thread([this, session] {
       session_reader(session);
-      mark_session_done(session, true);
+      session->reader_done = true;
+      note_session_progress(*session);
     });
     session->writer = std::thread([this, session] {
       while (true) {
@@ -312,13 +421,16 @@ void EvolutionCoordinator::accept_loop() {
         const Status sent = send_frame(session->connection, item->second);
         if (sent.is_failure()) {
           session->closed = true;
-          session->connection.close();
+          session->connection.interrupt();
           session->outgoing->close();
           break;
         }
       }
-      mark_session_done(session, false);
+      session->writer_done = true;
+      note_session_progress(*session);
     });
+    session->threads_stored = true;
+    note_session_progress(*session);
   }
 }
 
@@ -331,6 +443,7 @@ void EvolutionCoordinator::session_reader(std::shared_ptr<Session> session) {
     if (!sequence.has_value()) {
       // Explicit backpressure: the frame is refused, not silently dropped.
       internal::StateLockGuard guard(state_mutex_, state_lock_owner_);
+      ++stats_.frames_received;
       ++stats_.queue_rejections;
       WireMessage body;
       (void)body.set_text(internal::field_id("status"), "QUEUE_FULL");
@@ -345,7 +458,7 @@ void EvolutionCoordinator::session_reader(std::shared_ptr<Session> session) {
     }
   }
   session->closed = true;
-  session->connection.close();
+  session->connection.interrupt();
   session->outgoing->close();
 }
 
@@ -354,9 +467,10 @@ void EvolutionCoordinator::event_loop() {
     auto item = events_->wait_pop();
     if (!item.has_value()) break;
     Event event = std::move(item->second);
-    handle_event(std::move(event));
-    {
+    if (event.session != nullptr) {
+      handle_event(std::move(event));
       internal::StateLockGuard guard(state_mutex_, state_lock_owner_);
+      ++stats_.frames_received;
       ++stats_.events_processed;
     }
     // Sessions whose threads have both ended are reaped here, on a thread that
@@ -386,14 +500,18 @@ void EvolutionCoordinator::respond(const std::shared_ptr<Session>& session, cons
   response.header.runtime_generation = request.header.runtime_generation;
   response.header.protocol_generation = request.header.protocol_generation;
   response.header.schema_generation = request.header.schema_generation;
-  response.header.coordinator_epoch = durable_.coordinator_epoch;
+  response.header.coordinator_epoch = CoordinatorEpoch::from_raw(published_epoch_.load());
   response.header.evolution_epoch = request.header.evolution_epoch;
   response.header.boot = request.header.boot;
   response.header.sequence = ++frame_counter_;
   const std::string encoded = body.encode();
   if (encoded.size() > limits::kFrameBytes) return;
   response.payload = encoded;
-  (void)session->outgoing->offer(std::move(response));
+  if (!session->outgoing->offer(std::move(response)).has_value()) {
+    // The peer does not read its responses. It would wait for this one for ever.
+    session->closed = true;
+    session->connection.interrupt();
+  }
 }
 
 Status EvolutionCoordinator::send_to_worker_locked(const WorkerId& worker, MessageType type,
@@ -521,7 +639,11 @@ Status EvolutionCoordinator::validate_frame_semantics_locked(const Session& sess
     // without mutation authority. Nothing else is.
     const bool bootstrap = frame.header.type == MessageType::RegisterComponent ||
                            frame.header.type == MessageType::PublishCapability;
-    if (!bootstrap) {
+    // A drain takes the authority away before the worker can report that it has
+    // finished, so that report is accepted from a worker that was asked to drain.
+    const bool drain_report = frame.header.type == MessageType::PublishCompletion && live->second.draining &&
+                              message.boolean(internal::field_id("drain")).value_or(false);
+    if (!bootstrap && !drain_report) {
       return Status::failure(ErrorCode::Unauthorized,
                              "negotiated operation class does not permit mutating messages");
     }
@@ -550,33 +672,23 @@ void EvolutionCoordinator::handle_frame(const std::shared_ptr<Session>& session,
     }
     ProtocolHandshake handshake;
     handshake.component = message.ident<RuntimeComponentIdTag, 63>(internal::field_id("component"));
-    const auto version_text = message.text(internal::field_id("version"));
-    if (version_text.has_value()) {
-      const auto parsed = VersionNumber::parse(*version_text);
-      if (parsed.has_value()) handshake.version.number = *parsed;
-    }
-    const auto artifact = message.text(internal::field_id("artifact"));
-    if (artifact.has_value()) handshake.version.artifact.build = BuildId::from_valid(*artifact);
+    RequestReader fields(message);
+    fields.version(handshake.version);
     handshake.runtime_generation = message.generation<RuntimeGenerationTag>(internal::field_id("runtime_generation"));
     handshake.worker = message.ident<WorkerIdTag, 63>(internal::field_id("worker"));
     handshake.boot = message.generation<WorkerBootIdTag>(internal::field_id("boot"));
     handshake.protocol = message.ident<ProtocolIdTag, 63>(internal::field_id("protocol"));
-    const auto protocols = message.text(internal::field_id("supported_protocols"));
-    if (protocols.has_value()) {
-      (void)decode_generation_set(*protocols, handshake.supported_protocols);
-    }
+    (void)fields.generations("supported_protocols", handshake.supported_protocols);
     handshake.required_minimum =
         message.generation<ProtocolGenerationTag>(internal::field_id("required_minimum"));
-    const auto schemas = message.text(internal::field_id("supported_schemas"));
-    if (schemas.has_value()) (void)decode_generation_set(*schemas, handshake.supported_schemas);
+    (void)fields.generations("supported_schemas", handshake.supported_schemas);
     handshake.committed_schema =
         message.generation<SchemaGenerationTag>(internal::field_id("committed_schema"));
     handshake.capability_generation =
         message.generation<CapabilityGenerationTag>(internal::field_id("capability_generation"));
     handshake.evolution_epoch = message.generation<EvolutionEpochTag>(internal::field_id("evolution_epoch"));
     handshake.coordinator_epoch = message.generation<CoordinatorEpochTag>(internal::field_id("coordinator_epoch"));
-    const auto features = message.text(internal::field_id("features"));
-    if (features.has_value()) handshake.features = decode_features(*features);
+    fields.features(handshake.features);
     const auto role = message.text(internal::field_id("declared_role"));
     if (role.has_value()) handshake.declared_role = NoteText::from_valid(*role);
 
@@ -584,20 +696,39 @@ void EvolutionCoordinator::handle_frame(const std::shared_ptr<Session>& session,
     peer.session = session->id;
     peer.is_operator = session->loopback && ((frame.header.flags & kFrameFlagOperator) != 0);
     peer.authenticated = peer.is_operator;
-    const CommandResult result = command_hello(handshake, peer);
-    if (result.is_ok()) {
-      session->peer = peer;
-      session->handshaked = true;
-      session->last_sequence = frame.header.sequence;
-    } else {
+    Status acceptable = fields.status();
+    {
+      // A session belongs to the incarnation that opened it. It may negotiate
+      // again, but as another worker it would leave the first one live for ever.
       internal::StateLockGuard guard(state_mutex_, state_lock_owner_);
-      ++stats_.frames_rejected;
+      const PeerIdentity& opened_by = session->peer;
+      if (acceptable.is_ok() && session->handshaked &&
+          (opened_by.worker != handshake.worker || opened_by.boot != handshake.boot ||
+           opened_by.component != handshake.component ||
+           opened_by.runtime_generation != handshake.runtime_generation)) {
+        acceptable = Status::failure(ErrorCode::Conflict, "session already belongs to another worker incarnation");
+      }
+    }
+    const CommandResult result =
+        acceptable.is_ok() ? command_hello(handshake, peer) : internal::failure_result(acceptable);
+    {
+      internal::StateLockGuard guard(state_mutex_, state_lock_owner_);
+      if (result.is_ok()) {
+        session->peer = peer;
+        session->handshaked = true;
+        session->last_sequence = frame.header.sequence;
+        // The rollout may have moved since the handshake was decided.
+        refresh_session_authority_locked(*session);
+      } else {
+        ++stats_.frames_rejected;
+      }
     }
     respond(session, frame, MessageType::HelloAck, result);
     return;
   }
 
   WireMessage message;
+  PeerIdentity peer;
   {
     internal::StateLockGuard guard(state_mutex_, state_lock_owner_);
     const Status valid = validate_frame_semantics_locked(*session, frame, message);
@@ -619,9 +750,10 @@ void EvolutionCoordinator::handle_frame(const std::shared_ptr<Session>& session,
       ++worker->second.frames;
       worker->second.evidence = durable_.evidence_generation;
     }
+    peer = session->peer;
   }
 
-  const PeerIdentity peer = session->peer;
+  RequestReader fields(message);
   const FieldId f_component = internal::field_id("component");
   const FieldId f_generation = internal::field_id("runtime_generation");
   const FieldId f_plan = internal::field_id("plan");
@@ -632,7 +764,6 @@ void EvolutionCoordinator::handle_frame(const std::shared_ptr<Session>& session,
   const FieldId f_worker = internal::field_id("worker");
   const FieldId f_boot = internal::field_id("boot");
   const FieldId f_reason = internal::field_id("reason");
-  const FieldId f_json = internal::field_id("json");
   const FieldId f_migration_outcome = internal::field_id("migration_outcome");
   const FieldId f_state_digest = internal::field_id("state_digest");
   const FieldId f_target_schema = internal::field_id("target_schema");
@@ -643,26 +774,13 @@ void EvolutionCoordinator::handle_frame(const std::shared_ptr<Session>& session,
     case MessageType::RegisterComponent: {
       RuntimeComponentVersion version;
       version.component = message.ident<RuntimeComponentIdTag, 63>(f_component);
-      const auto version_text = message.text(internal::field_id("version"));
-      if (version_text.has_value()) {
-        const auto parsed = VersionNumber::parse(*version_text);
-        if (parsed.has_value()) version.version.number = *parsed;
-      }
-      const auto artifact = message.text(internal::field_id("artifact"));
-      if (artifact.has_value()) version.version.artifact.build = BuildId::from_valid(*artifact);
+      fields.version(version.version);
       version.generation = message.generation<RuntimeGenerationTag>(f_generation);
-      const auto protocols = message.text(internal::field_id("supported_protocols"));
-      if (protocols.has_value()) (void)decode_generation_set(*protocols, version.protocols.supported);
-      const auto readable = message.text(internal::field_id("readable_protocols"));
-      if (readable.has_value()) {
-        (void)decode_generation_set(*readable, version.protocols.readable);
-      } else {
+      (void)fields.generations("supported_protocols", version.protocols.supported);
+      if (!fields.generations("readable_protocols", version.protocols.readable)) {
         version.protocols.readable = version.protocols.supported;
       }
-      const auto writable = message.text(internal::field_id("writable_protocols"));
-      if (writable.has_value()) {
-        (void)decode_generation_set(*writable, version.protocols.writable);
-      } else {
+      if (!fields.generations("writable_protocols", version.protocols.writable)) {
         version.protocols.writable = version.protocols.supported;
       }
       version.protocols.minimum_safety =
@@ -670,95 +788,46 @@ void EvolutionCoordinator::handle_frame(const std::shared_ptr<Session>& session,
       if (!version.protocols.minimum_safety.is_set()) {
         version.protocols.minimum_safety = ProtocolGeneration::from_raw(1);
       }
-      const auto schemas = message.text(internal::field_id("supported_schemas"));
-      if (schemas.has_value()) (void)decode_generation_set(*schemas, version.schemas.supported);
-      const auto schema_readable = message.text(internal::field_id("readable_schemas"));
-      if (schema_readable.has_value()) {
-        (void)decode_generation_set(*schema_readable, version.schemas.readable);
-      } else {
+      (void)fields.generations("supported_schemas", version.schemas.supported);
+      if (!fields.generations("readable_schemas", version.schemas.readable)) {
         version.schemas.readable = version.schemas.supported;
       }
-      const auto schema_writable = message.text(internal::field_id("writable_schemas"));
-      if (schema_writable.has_value()) {
-        (void)decode_generation_set(*schema_writable, version.schemas.writable);
-      } else {
+      if (!fields.generations("writable_schemas", version.schemas.writable)) {
         version.schemas.writable = version.schemas.supported;
       }
       // State *format* generations describe the durable container, not the
       // logical schema: they are declared explicitly and default to the
       // container generation this build understands.
-      const auto formats_readable = message.text(internal::field_id("readable_formats"));
-      if (formats_readable.has_value()) {
-        (void)decode_generation_set(*formats_readable, version.schemas.readable_formats);
-      } else {
+      if (!fields.generations("readable_formats", version.schemas.readable_formats)) {
         (void)version.schemas.readable_formats.add(kStateFormatGenerationV1);
       }
-      const auto formats_writable = message.text(internal::field_id("writable_formats"));
-      if (formats_writable.has_value()) {
-        (void)decode_generation_set(*formats_writable, version.schemas.writable_formats);
-      } else {
+      if (!fields.generations("writable_formats", version.schemas.writable_formats)) {
         (void)version.schemas.writable_formats.add(kStateFormatGenerationV1);
       }
       version.capability_generation =
           message.generation<CapabilityGenerationTag>(internal::field_id("capability_generation"));
       if (!version.capability_generation.is_set()) version.capability_generation = CapabilityGeneration::first();
-      const auto lifecycle = message.text(internal::field_id("lifecycle"));
-      if (lifecycle.has_value()) {
-        const auto parsed = parse_lifecycle(*lifecycle);
-        if (parsed.has_value()) version.lifecycle = *parsed;
-      }
-      const auto provenance = message.text(internal::field_id("provenance"));
-      if (provenance.has_value()) {
-        const auto parsed = parse_evidence_class(*provenance);
-        if (parsed.has_value()) version.provenance = *parsed;
-      } else {
+      (void)fields.name("lifecycle", parse_lifecycle, version.lifecycle);
+      if (!fields.name("provenance", parse_evidence_class, version.provenance)) {
         version.provenance = EvidenceClass::Real;
       }
-      const auto feature_text = message.text(internal::field_id("features"));
-      if (feature_text.has_value()) version.features = decode_features(*feature_text);
-      const auto migration_text = message.text(internal::field_id("migrations"));
-      if (migration_text.has_value()) {
-        std::size_t start = 0;
-        while (start < migration_text->size() && version.migrations.size() < limits::kMessageFields) {
-          const std::size_t comma = migration_text->find(',', start);
-          const std::size_t end = comma == std::string_view::npos ? migration_text->size() : comma;
-          const std::string_view entry = migration_text->substr(start, end - start);
-          const std::size_t first = entry.find(':');
-          const std::size_t second = first == std::string_view::npos ? std::string_view::npos : entry.find(':', first + 1);
-          bool ok = true;
-          if (first != std::string_view::npos) {
-            MigrationCapability capability;
-            capability.id = MigrationId::from_valid(entry.substr(0, first));
-            capability.schema = internal::component_state_schema_id();
-            capability.source = SchemaGeneration::from_raw(parse_u64(entry.substr(first + 1, second - first - 1), ok));
-            capability.target =
-                second == std::string_view::npos
-                    ? SchemaGeneration::unset()
-                    : SchemaGeneration::from_raw(parse_u64(entry.substr(second + 1), ok));
-            capability.reversible = true;
-            capability.generation = MigrationGeneration::first();
-            if (ok && !capability.id.empty()) version.migrations.push_back(capability);
-          }
-          if (comma == std::string_view::npos) break;
-          start = comma + 1;
-        }
-      }
+      fields.features(version.features);
+      fields.migrations(version.migrations);
       version.evidence = EvidenceGeneration::unset();
-      result = command_register_component(peer, version);
+      result = fields.status().is_ok() ? command_register_component(peer, version)
+                                       : internal::failure_result(fields.status());
       response_type = MessageType::RegisterComponentAck;
       break;
     }
     case MessageType::PublishCapability: {
-      const auto capability_text = message.text(internal::field_id("capability_generation"));
-      bool ok = false;
-      const std::uint64_t raw = capability_text.has_value() ? parse_u64(*capability_text, ok) : 0;
-      (void)ok;
-      const auto feature_text = message.text(internal::field_id("features"));
-      result = command_publish_capability(
-          peer, message.ident<RuntimeComponentIdTag, 63>(f_component),
-          message.generation<RuntimeGenerationTag>(f_generation),
-          CapabilityGeneration::from_raw(raw),
-          feature_text.has_value() ? decode_features(*feature_text) : std::vector<FeatureSupport>{});
+      std::vector<FeatureSupport> features;
+      fields.features(features);
+      result = fields.status().is_ok()
+                   ? command_publish_capability(peer, message.ident<RuntimeComponentIdTag, 63>(f_component),
+                                                message.generation<RuntimeGenerationTag>(f_generation),
+                                                CapabilityGeneration::from_raw(capability_field(message).value_or(0)),
+                                                features)
+                   : internal::failure_result(fields.status());
       response_type = MessageType::PublishCapabilityAck;
       break;
     }
@@ -766,6 +835,8 @@ void EvolutionCoordinator::handle_frame(const std::shared_ptr<Session>& session,
       CompatibilityEdge edge;
       edge.from = message.generation<RuntimeGenerationTag>(internal::field_id("from_generation"));
       edge.to = message.generation<RuntimeGenerationTag>(internal::field_id("to_generation"));
+      EvidenceClass provenance = EvidenceClass::Unknown;
+      (void)fields.name("provenance", parse_evidence_class, provenance);
       bool aspects_ok = true;
       for (std::size_t i = 0; i < kCompatAspectCount; ++i) {
         std::string name = "aspect_";
@@ -796,7 +867,7 @@ void EvolutionCoordinator::handle_frame(const std::shared_ptr<Session>& session,
           break;
         }
         edge.aspects[i].outcome = *outcome;
-        edge.aspects[i].provenance = EvidenceClass::Real;
+        edge.aspects[i].provenance = provenance;
         edge.aspects[i].evidence = EvidenceGeneration::first();
         edge.aspects[i].detail = DetailText::from_valid("published over the wire");
       }
@@ -818,7 +889,8 @@ void EvolutionCoordinator::handle_frame(const std::shared_ptr<Session>& session,
       edge.migration = message.ident<MigrationIdTag, 63>(internal::field_id("migration"));
       edge.migration_generation =
           message.generation<MigrationGenerationTag>(internal::field_id("migration_generation"));
-      result = command_publish_compatibility(peer, edge);
+      result = fields.status().is_ok() ? command_publish_compatibility(peer, edge)
+                                       : internal::failure_result(fields.status());
       response_type = MessageType::PublishCompatibilityAck;
       break;
     }
@@ -832,15 +904,15 @@ void EvolutionCoordinator::handle_frame(const std::shared_ptr<Session>& session,
       descriptor.writable_formats.max = message.generation<SchemaGenerationTag>(internal::field_id("writable_max"));
       descriptor.reverse_migration_to =
           message.generation<SchemaGenerationTag>(internal::field_id("reverse_migration_to"));
-      descriptor.provenance = EvidenceClass::Real;
+      (void)fields.name("provenance", parse_evidence_class, descriptor.provenance);
       descriptor.evidence = EvidenceGeneration::first();
-      const auto fields = message.text(internal::field_id("fields"));
-      if (fields.has_value()) {
+      const auto field_list = message.text(internal::field_id("fields"));
+      if (field_list.has_value()) {
         std::size_t start = 0;
-        while (start < fields->size() && descriptor.fields.size() < limits::kMessageFields) {
-          const std::size_t comma = fields->find(',', start);
-          const std::size_t end = comma == std::string_view::npos ? fields->size() : comma;
-          const std::string_view entry = fields->substr(start, end - start);
+        while (start < field_list->size() && descriptor.fields.size() < limits::kMessageFields) {
+          const std::size_t comma = field_list->find(',', start);
+          const std::size_t end = comma == std::string_view::npos ? field_list->size() : comma;
+          const std::string_view entry = field_list->substr(start, end - start);
           const std::size_t first = entry.find(':');
           const std::size_t second = first == std::string_view::npos ? std::string_view::npos : entry.find(':', first + 1);
           if (first != std::string_view::npos) {
@@ -856,15 +928,27 @@ void EvolutionCoordinator::handle_frame(const std::shared_ptr<Session>& session,
           start = comma + 1;
         }
       }
-      result = command_publish_schema(peer, descriptor);
+      result = fields.status().is_ok() ? command_publish_schema(peer, descriptor)
+                                       : internal::failure_result(fields.status());
       response_type = MessageType::PublishSchemaAck;
       break;
     }
     case MessageType::NegotiateProtocol: {
       ProtocolGenerationSet supported;
-      const auto text = message.text(internal::field_id("supported_protocols"));
-      if (text.has_value()) (void)decode_generation_set(*text, supported);
-      result = command_negotiate(peer, supported);
+      (void)fields.generations("supported_protocols", supported);
+      result = fields.status().is_ok() ? command_negotiate(peer, supported)
+                                       : internal::failure_result(fields.status());
+      if (result.is_ok()) {
+        // The session speaks the generation it was just told, from the next frame.
+        internal::StateLockGuard guard(state_mutex_, state_lock_owner_);
+        session->peer.agreed_protocol =
+            result.fields.generation<ProtocolGenerationTag>(internal::field_id("negotiated_protocol"));
+        const auto live = live_workers_.find(session->peer.worker);
+        if (live != live_workers_.end() && live->second.session == session->id) {
+          live->second.negotiated_protocol = session->peer.agreed_protocol;
+        }
+        refresh_session_authority_locked(*session);
+      }
       response_type = MessageType::NegotiateProtocolAck;
       break;
     }
@@ -970,13 +1054,10 @@ void EvolutionCoordinator::handle_frame(const std::shared_ptr<Session>& session,
       } else if (live->second.boot != peer.boot) {
         result = internal::failure_result(Status::failure(ErrorCode::StaleBoot, "boot identity mismatch"));
       } else {
-        live->second.active = true;
-        const auto capability_text = message.text(internal::field_id("capability_generation"));
-        if (capability_text.has_value()) {
-          bool ok = false;
-          const std::uint64_t raw = parse_u64(*capability_text, ok);
-          if (ok) live->second.capability_generation = CapabilityGeneration::from_raw(raw);
-        }
+        // A heartbeat proves that the process is alive. It does not make a worker
+        // active again that has reported its drain complete.
+        const auto capability = capability_field(message);
+        if (capability.has_value()) live->second.capability_generation = CapabilityGeneration::from_raw(*capability);
         JsonWriter writer;
         writer.begin_object();
         writer.field("status", "OK");
@@ -1009,10 +1090,21 @@ void EvolutionCoordinator::handle_frame(const std::shared_ptr<Session>& session,
         const EvolutionPlanId plan_id = message.ident<EvolutionPlanIdTag, 63>(f_plan);
         const SchemaGeneration observed =
             message.generation<SchemaGenerationTag>(internal::field_id("state_generation"));
-        for (auto& action : pending_actions_) {
+        for (auto& action : durable_.pending_actions) {
           if (action.worker != peer.worker) continue;
           if (!plan_id.empty() && action.plan != plan_id) continue;
           if (action.state == ActionState::Acknowledged || action.state == ActionState::Abandoned) continue;
+          EvolutionPlan* plan = mutable_plan_locked(action.plan);
+          if (plan == nullptr || plan->component != peer.component ||
+              plan->candidate_generation != peer.runtime_generation) {
+            continue;
+          }
+          if (plan->superseded || plan->stage == RolloutStage::RolledBack) {
+            // Such a plan accepts no late completion, on this path either.
+            action.state = ActionState::Abandoned;
+            action.detail = NoteText::from_valid("plan ended before the outcome was reconciled");
+            continue;
+          }
           const auto outcome_text = message.text(f_migration_outcome);
           MigrationOutcome outcome = MigrationOutcome::OutcomeUnknown;
           if (outcome_text.has_value()) {
@@ -1022,23 +1114,27 @@ void EvolutionCoordinator::handle_frame(const std::shared_ptr<Session>& session,
           // A worker reports facts; the coordinator draws the conclusion. An
           // observed state at the migration target means the commit happened
           // exactly once, whether or not the acknowledgement ever arrived.
-          if (outcome == MigrationOutcome::OutcomeUnknown && observed.is_set()) {
-            if (observed == action.target) {
-              const SchemaDescriptor* target_schema =
-                  durable_.schemas.find(internal::component_state_schema_id(), action.target);
-              outcome = (target_schema != nullptr && target_schema->reverse_migration_to.is_set())
-                            ? MigrationOutcome::RollbackAvailable
-                            : MigrationOutcome::Irreversible;
-            } else if (observed == action.source) {
-              continue;  // nothing committed: the attempt stays outstanding
+          if (observed.is_set() && observed != action.target) {
+            // Nothing committed. The attempt stays outstanding while it may still
+            // be on its way, and is given up once it cannot be: its incarnation has
+            // been replaced, or it was never delivered or belongs to an earlier run.
+            if (observed == action.source &&
+                (peer.boot > action.boot || action.state == ActionState::OutcomeUnknown)) {
+              action.state = ActionState::Abandoned;
+              action.detail = NoteText::from_valid("state is still at the source generation; not carried out");
             }
+            continue;
           }
-          const bool committed = outcome == MigrationOutcome::Committed ||
+          const bool committed = observed.is_set() || outcome == MigrationOutcome::Committed ||
                                  outcome == MigrationOutcome::RollbackAvailable ||
                                  outcome == MigrationOutcome::Irreversible;
           if (!committed) continue;
-          EvolutionPlan* plan = mutable_plan_locked(action.plan);
-          if (plan == nullptr) continue;
+          if (migration_is_irreversible_locked(action.source, action.target)) {
+            outcome = MigrationOutcome::Irreversible;
+          } else if (outcome != MigrationOutcome::Committed && outcome != MigrationOutcome::Irreversible) {
+            outcome = MigrationOutcome::RollbackAvailable;
+          }
+          if (durable_.migrations.size() >= limits::kMigrationRecords) continue;
           action.state = ActionState::Acknowledged;
           MigrationRecord record;
           record.id = action.migration;
@@ -1057,11 +1153,9 @@ void EvolutionCoordinator::handle_frame(const std::shared_ptr<Session>& session,
           record.provenance = EvidenceClass::Real;
           record.recorded_at = plan->stage_generation;
           record.detail = DetailText::from_valid("reconciled after an ambiguous completion");
-          if (durable_.migrations.size() < limits::kMigrationRecords) {
-            durable_.migrations.push_back(record);
-            if (outcome == MigrationOutcome::Irreversible) plan->rollback_barrier_crossed = true;
-            ++stats_.migrations_committed;
-          }
+          durable_.migrations.push_back(record);
+          if (outcome == MigrationOutcome::Irreversible) plan->rollback_barrier_crossed = true;
+          ++stats_.migrations_committed;
         }
         durable_.evidence_generation = durable_.evidence_generation.next();
         const Status encoded_status = encode_locked(encoded);
@@ -1148,11 +1242,7 @@ void EvolutionCoordinator::handle_frame(const std::shared_ptr<Session>& session,
   }
   {
     internal::StateLockGuard guard(state_mutex_, state_lock_owner_);
-    if (result.is_ok()) {
-      ++stats_.events_processed;
-    } else {
-      ++stats_.events_rejected;
-    }
+    if (result.status.is_failure()) ++stats_.events_rejected;
   }
   respond(session, frame, response_type, result);
 }

@@ -15,7 +15,8 @@ namespace ref {
 // One mutating command. Mutating commands are serialized from their first look
 // at the state until their image has been written, so images reach the file in
 // the order the changes were made. A command is also atomic: unless it reaches
-// commit(), the durable state and the action ledger are put back as they were,
+// commit(), the durable state, the action ledger and the drain and fence marks
+// of the live workers are put back as they were,
 // whether it was refused half way or its image could not be written. A command
 // that reported a failure is therefore never made durable by a later command.
 class EvolutionCoordinator::CommandScope {
@@ -37,7 +38,7 @@ class EvolutionCoordinator::CommandScope {
   bool armed_{false};
   bool committed_{false};
   DurableState durable_{};
-  std::vector<PendingAction> pending_actions_{};
+  std::map<WorkerId, LiveWorker> live_workers_{};
 };
 
 namespace internal {
